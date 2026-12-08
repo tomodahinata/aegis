@@ -1,6 +1,8 @@
 # @aegiskit/store-upstash
 
-An atomic, **serverless-correct** rate-limit store for [Aegis](https://github.com/your-org/aegis), backed by [Upstash Redis](https://upstash.com).
+An atomic, **serverless-correct** rate-limit store for [Aegis](https://github.com/tomodahinata/aegis), backed by [Upstash Redis](https://upstash.com).
+
+> New to Aegis? Start with the CLI: `npx @aegiskit/cli scan` (and `npx @aegiskit/cli diff --base origin/main` for Supabase RLS access changes) — see [`@aegiskit/cli`](https://github.com/tomodahinata/aegis/tree/main/packages/cli#readme).
 
 This is the store that makes Aegis rate limiting correct on serverless: the increment is a single atomic Redis op (a Lua `INCR` + first-hit `PEXPIRE`), so concurrent function invocations share one counter — unlike an in-process map, which resets per instance and never actually limits.
 

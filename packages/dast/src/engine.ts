@@ -5,11 +5,22 @@
  * socket and no ledger — so `requestsSent` is provably 0.
  */
 
+import {
+  type Budget,
+  checkScope,
+  createHttpClient,
+  createLedger,
+  createRequestGate,
+  credentialValues,
+  type HttpClient,
+  type RemoteConsent,
+  resolveBudget,
+  resolveScopePolicy,
+} from '@aegiskit/net-safety';
 import type { ScanResult } from '@aegiskit/scanner';
 import { type CanaryServer, startCanaryServer } from './canary/server';
 import { type Correlation, correlate } from './correlate';
-import { createHttpClient, type HttpClient } from './http/client';
-import type { CapturedResponse } from './http/evidence';
+import { type CapturedResponse, redactFinding } from './http/evidence';
 import { ALL_PROBES } from './probes/registry';
 import type {
   BlastRadius,
@@ -19,10 +30,6 @@ import type {
   ProbeContext,
   Target,
 } from './probes/types';
-import { type Budget, createLedger, resolveBudget } from './safety/budget';
-import { type RemoteConsent, resolveScopePolicy } from './safety/consent';
-import { checkScope } from './safety/scope';
-import { createRequestGate } from './scheduler/scheduler';
 import { discoverRoutes, targetFromUrl } from './targets/discover';
 
 export type ProbeMode = 'passive' | 'active' | 'dry-run';
@@ -171,6 +178,9 @@ export async function probe(options: ProbeOptions): Promise<ProbeResult> {
   const gate = createRequestGate({ budget, ledger, signal });
 
   const dryRun = mode === 'dry-run';
+  // The run's own credentials, masked by value in every finding: an endpoint that echoes the session (a
+  // debug route, an error page) would otherwise write the operator's live token into the report.
+  const knownSecrets = options.identities?.identities.flatMap(credentialValues) ?? [];
   const findings: DynamicFinding[] = [];
   const plan: PlannedRequest[] = [];
   let probesFailed = 0;
@@ -207,9 +217,14 @@ export async function probe(options: ProbeOptions): Promise<ProbeResult> {
         http: realClient ?? planningClient(candidate.meta.id, candidate.meta.blastRadius, plan),
         canary,
         ...(options.identities ? { identities: options.identities } : {}),
-        report: (finding) => {
-          findings.push(finding);
-        },
+        // Plan-only in dry-run: probes see the planning client's EMPTY_RESPONSE, which is not an
+        // observation of the target — recording what they "find" in it would fabricate evidence
+        // (e.g. "CSP not set" on a server that was never contacted).
+        report: dryRun
+          ? () => {}
+          : (finding) => {
+              findings.push(redactFinding(finding, knownSecrets));
+            },
       };
       try {
         await candidate.run(ctx);

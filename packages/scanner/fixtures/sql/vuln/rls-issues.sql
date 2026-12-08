@@ -10,7 +10,7 @@ create function public.purge() returns void language sql security definer
 create table public.notes (id uuid primary key, owner uuid);
 alter table public.notes enable row level security;
 
--- rls/write-policy-without-check: INSERT policy with no WITH CHECK (no USING to fall back on → unrestricted insert).
+-- rls/write-policy-without-check: INSERT policy with no WITH CHECK (inert: PostgreSQL admits no inserts — a forgotten ownership check).
 create policy "notes_insert" on public.notes for insert to authenticated;
 
 -- rls/permissive-write-policy: a write command with an unconditional true predicate.

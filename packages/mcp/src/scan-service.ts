@@ -56,6 +56,11 @@ export interface FindingRow {
 
 export interface ScanSummary {
   readonly scannedFiles: number;
+  /**
+   * Directories the scan could not read and did NOT analyze (`dir (EACCES)`, relative to the target) —
+   * a clean summary must never hide them. (An unreadable Supabase SQL directory fails the scan instead.)
+   */
+  readonly unreadableDirectories: readonly string[];
   readonly total: number;
   readonly counts: Summary;
   /** Highest-priority findings first, capped at the requested limit. */
@@ -104,12 +109,31 @@ function toRow(finding: Finding, cwd: string): FindingRow {
   };
 }
 
+export interface ScanServiceOptions {
+  /**
+   * Directories every scanned file must resolve into (the server's allowed roots): a linked file that
+   * resolves elsewhere fails the scan instead of being read. See `ProjectScanOptions.confineTo`.
+   */
+  readonly confineTo?: readonly string[];
+}
+
 /** Scan `cwd` and return a prioritized, capped summary safe to hand an agent. */
-export function scanAndSummarize(cwd: string, limit = DEFAULT_SCAN_LIMIT): ScanSummary {
-  const result = scanProject(cwd);
+export function scanAndSummarize(
+  cwd: string,
+  limit = DEFAULT_SCAN_LIMIT,
+  options: ScanServiceOptions = {},
+): ScanSummary {
+  const unreadableDirectories: string[] = [];
+  const result = scanProject(cwd, {
+    ...(options.confineTo !== undefined ? { confineTo: options.confineTo } : {}),
+    onUnreadableDirectory: (dir, code) => {
+      unreadableDirectories.push(`${relative(cwd, dir) || '.'} (${code})`);
+    },
+  });
   const ordered = [...result.findings].sort(byPriority);
   return {
     scannedFiles: result.scannedFiles,
+    unreadableDirectories,
     total: result.findings.length,
     counts: result.summary,
     findings: ordered.slice(0, Math.max(0, limit)).map((finding) => toRow(finding, cwd)),
@@ -118,8 +142,16 @@ export function scanAndSummarize(cwd: string, limit = DEFAULT_SCAN_LIMIT): ScanS
 }
 
 /** Scan `cwd` and return full detail for the finding with `fingerprint`, or `undefined` if none matches. */
-export function explainFinding(cwd: string, fingerprint: string): FindingDetail | undefined {
-  const result = scanProject(cwd);
+export function explainFinding(
+  cwd: string,
+  fingerprint: string,
+  options: ScanServiceOptions = {},
+): FindingDetail | undefined {
+  const result = scanProject(cwd, {
+    ...(options.confineTo !== undefined ? { confineTo: options.confineTo } : {}),
+    // A skipped directory is scan_project's to report; this call only looks one finding up.
+    onUnreadableDirectory: () => {},
+  });
   const finding = result.findings.find((f) => fingerprintFinding(f, cwd) === fingerprint);
   if (finding === undefined) {
     return undefined;

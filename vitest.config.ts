@@ -7,7 +7,10 @@ import { defineConfig } from 'vitest/config';
  * React component / accessibility tests; see `apps/dashboard/vitest.config.ts`.
  */
 
-// v8 coverage instrumentation inflates wall-clock time several-fold, which would flake the handful of
+// The tests that pin linear-time parsing measure CPU time (`process.cpuUsage()`), not wall-clock time, so
+// other processes on the machine do not change the result.
+//
+// v8 coverage instrumentation inflates run time several-fold, which would flake the handful of
 // timing smoke-checks (e.g. the SQL predicate DoS guard). We surface the coverage run to tests via
 // `VITEST_COVERAGE` so those checks can relax their budget under instrumentation while staying strict
 // for the plain `pnpm test` path that devs and the pre-push hook run.
@@ -41,8 +44,19 @@ export default defineConfig({
         'packages/core/src/**': { statements: 93, branches: 91, functions: 90, lines: 93 },
         'packages/next/src/**': { statements: 95, branches: 88, functions: 100, lines: 95 },
         'packages/scanner/src/**': { statements: 94, branches: 87, functions: 97, lines: 94 },
-        'packages/dast/src/**': { statements: 90, branches: 78, functions: 88, lines: 91 },
-        'packages/cli/src/**': { statements: 74, branches: 57, functions: 84, lines: 73 },
+        // net-safety carries the shared network core extracted from dast (scope/consent/budget/
+        // scheduler/gated-client/redaction/identity). Its floors hold the branch coverage that moved
+        // OUT of dast — see the dast branch note below.
+        'packages/net-safety/src/**': { statements: 92, branches: 90, functions: 81, lines: 96 },
+        // branches lowered 78→76 as a one-time structural adjustment: the high-branch safety modules
+        // moved to @aegiskit/net-safety (now gated at branches 90). Not a regression — those branches
+        // are still covered, just attributed to net-safety. statements/functions rose (90→91, 88→93).
+        'packages/dast/src/**': { statements: 91, branches: 76, functions: 93, lines: 91 },
+        'packages/cli/src/**': { statements: 92, branches: 76, functions: 95, lines: 92 },
+        // policy-diff is the RLS access-diff engine (the PR gate's verdict) and mcp the agent surface;
+        // both were ungated until 2026-12 — floors start at their measured coverage.
+        'packages/policy-diff/src/**': { statements: 96, branches: 90, functions: 100, lines: 96 },
+        'packages/mcp/src/**': { statements: 88, branches: 76, functions: 86, lines: 87 },
         'packages/observability/src/**': { statements: 98, branches: 84, functions: 91, lines: 98 },
         'packages/store-supabase/src/**': {
           statements: 85,

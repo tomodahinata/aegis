@@ -5,17 +5,13 @@
  * Positioning note (why this tool exists): LLM code reviewers can *guess* at what a migration does;
  * this returns a reproducible verdict — same input, same answer, fail-closed on anything
  * unverifiable — so an agent reviewing a PR can quote a stable access delta instead of
- * approximating one. Read-only: the underlying git operations are `rev-parse`/`ls-tree`/`show`.
+ * approximating one. Read-only: git reads objects and the index (see the CLI's `aegis diff`), and never
+ * runs the `core.fsmonitor` or clean-filter commands a repository config can name. In a partial clone it
+ * may fetch a missing object with the repository's own remote settings.
  */
 
-import { sourcesAtRef, sourcesInWorktree } from '@aegiskit/cli';
-import {
-  type DeltaSummary,
-  diffAccess,
-  renderDeltaMarkdown,
-  summarizeDeltas,
-} from '@aegiskit/policy-diff';
-import { buildRlsModel } from '@aegiskit/scanner';
+import { diffAccessAt } from '@aegiskit/cli';
+import { type DeltaSummary, renderDeltaMarkdown, summarizeDeltas } from '@aegiskit/policy-diff';
 
 export interface PolicyDiffResult {
   readonly summary: DeltaSummary;
@@ -23,16 +19,37 @@ export interface PolicyDiffResult {
   readonly markdown: string;
 }
 
+export interface PolicyDiffOptions {
+  readonly trustedFunctions?: readonly string[];
+  /**
+   * Hard cap on the markdown length — the tool result lands in the agent's context window. The renderer
+   * sheds the least relevant detail first; when the high-severity rows alone exceed the cap it keeps the
+   * headline (full counts) and the Scope footer, and says how many of those rows are not shown, pointing
+   * at the lossless JSON form.
+   */
+  readonly maxChars?: number;
+}
+
 export function explainPolicyDiff(
   cwd: string,
   base: string,
-  trustedFunctions: readonly string[] = [],
+  options: PolicyDiffOptions = {},
 ): PolicyDiffResult {
-  const baseModel = buildRlsModel(sourcesAtRef(cwd, base));
-  const headModel = buildRlsModel(sourcesInWorktree(cwd));
-  const deltas = diffAccess(baseModel, headModel, { trustedFunctions });
+  // The CLI's own implementation, so the tool reads the same files the same way `aegis diff` does —
+  // and refuses, like it, a comparison it cannot vouch for: no Supabase SQL on either side, SQL behind a
+  // symbolic link or inside a submodule, SQL a sparse checkout left out, or a base file the working tree
+  // did not read that git does not record as deleted. No `allowEmpty` here: a throw surfaces as an
+  // `isError` tool result, never as an empty "no change".
+  const { deltas } = diffAccessAt(cwd, base, undefined, {
+    trustedFunctions: options.trustedFunctions ?? [],
+  });
   return {
     summary: summarizeDeltas(deltas),
-    markdown: renderDeltaMarkdown(deltas, { baseRef: base, headRef: 'working tree' }),
+    markdown: renderDeltaMarkdown(deltas, {
+      baseRef: base,
+      headRef: 'working tree',
+      ...(options.maxChars !== undefined ? { hardMaxChars: options.maxChars } : {}),
+      overflowHint: `Run \`aegis diff --base ${base} --format json\` for every delta.`,
+    }),
   };
 }

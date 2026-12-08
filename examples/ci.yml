@@ -14,16 +14,20 @@ jobs:
       contents: read
       security-events: write # required to upload SARIF
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false # the scan reads files only; keep the job token off disk
+      # The Action uses the Node already on PATH (it never changes it for later steps); it needs >= 22.
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
       - name: Aegis security scan
-        uses: your-org/aegis@v1
+        id: aegis
+        uses: tomodahinata/aegis@v1
         with:
           severity: HIGH
       - name: Upload SARIF
-        if: always()
-        uses: github/codeql-action/upload-sarif@v3
+        if: ${{ !cancelled() && steps.aegis.outputs.sarif-file != '' }}
+        uses: github/codeql-action/upload-sarif@v4
         with:
-          sarif_file: aegis.sarif
+          sarif_file: ${{ steps.aegis.outputs.sarif-file }}

@@ -1,41 +1,93 @@
 # @aegiskit/mcp
 
-Aegis as a [Model Context Protocol](https://modelcontextprotocol.io) server. Add it to Claude Code, Cursor, or any MCP-capable agent and it gains two tools:
+Aegis (Supabase RLS & Next.js authz) as a [Model Context Protocol](https://modelcontextprotocol.io)
+server. Add it to Claude Code, Cursor, Codex, or any MCP client and the agent gains three read-only
+tools:
 
-- **`scan_project`** — run the Aegis static scanner over a Next.js/Supabase project and return a prioritized summary of findings (RLS/authz correctness, secrets, CSP, injection…), each with a stable fingerprint.
-- **`explain_finding`** — given a fingerprint, return the full explanation of *why* it is a gap and, for Supabase RLS owner-scoping gaps, a concrete corrected `CREATE POLICY` you can adapt and apply.
+- **`scan_project`** `{ path?, limit? }` — run the Aegis static scanner over a Next.js/Supabase project
+  and return a prioritized summary of findings (RLS/authz, secrets, CSP, injection…), each with a stable
+  fingerprint. `limit` defaults to 20 (max 200).
+- **`explain_finding`** `{ fingerprint, path? }` — why that finding is a gap and, for Supabase RLS
+  owner-scoping gaps, a concrete `CREATE POLICY` to adapt and apply.
+- **`explain_policy_diff`** `{ base, path?, trustedFunctions? }` — the RLS access delta between a git ref
+  and the working tree (who can newly read or write what), the same rendering the GitHub Action posts,
+  capped at 20,000 characters. Anything the engine cannot interpret is reported as requires review;
+  SQL it cannot read at all (none on either side, behind a symbolic link or inside a submodule, left out
+  by a sparse checkout, or a base file the working tree did not read that git does not record as deleted)
+  is an error, never an empty delta. Use 0.2.0 or later: in 0.1.0 this tool reported some real access
+  widenings as no change (listed under 0.2.0 in the
+  [`@aegiskit/policy-diff` changelog](../policy-diff/CHANGELOG.md)). Widenings it is still known to miss are
+  in [What `aegis diff` cannot see](../../README.md#what-aegis-diff-cannot-see).
 
-This lets a coding agent find and fix the exact class of bug that dominates real vibe-coded incidents — "RLS exists but doesn't scope rows to the owner" — without leaving the editor. Evidence for secret-bearing findings is redacted before it reaches the model.
+An agent can scan, apply a fix, and re-check the access delta without leaving the editor. Evidence for
+secret-bearing findings is redacted before it reaches the model. Requires Node.js 22 or later.
 
-> **Honest scope.** Aegis reports and explains; it does not "protect" your app, and a suggested policy is advisory — your agent or you apply it, so Aegis never silently rewrites your SQL. It complements secure design, code review, and testing; it does not replace them.
+> **Honest scope.** Aegis reports and explains; it does not "protect" your app, and a suggested policy is
+> advisory — your agent or you apply it, so Aegis never rewrites your SQL. No finding means none was found
+> within what Aegis models; it is not a guarantee of safety. It complements secure design, code review,
+> and testing; it does not replace them.
 
-## Use with Claude Code
+## Setup
 
-Add to your project's `.mcp.json`:
+### Claude Code
+
+Run in your project directory:
+
+```bash
+claude mcp add --transport stdio aegis -- npx -y @aegiskit/mcp
+```
+
+### Codex
+
+```bash
+codex mcp add aegis -- npx -y @aegiskit/mcp --allow-root /absolute/path/to/your/project
+```
+
+### Cursor
+
+`.cursor/mcp.json` in the project (or `~/.cursor/mcp.json`):
 
 ```json
 {
   "mcpServers": {
-    "aegis": { "command": "npx", "args": ["-y", "@aegiskit/mcp"] }
+    "aegis": {
+      "command": "npx",
+      "args": ["-y", "@aegiskit/mcp", "--allow-root", "/absolute/path/to/your/project"]
+    }
   }
 }
 ```
 
-## Use with Cursor
+## Which directories the tools can read
 
-Add to `~/.cursor/mcp.json` (or the project `.cursor/mcp.json`):
+The model chooses each tool's `path`, and its context can contain untrusted text (repository files,
+issues, web pages), so the server confines every path:
 
-```json
-{
-  "mcpServers": {
-    "aegis": { "command": "npx", "args": ["-y", "@aegiskit/mcp"] }
-  }
-}
-```
+- The allowed roots are the directory the server starts in, plus each `--allow-root <dir>` (repeatable;
+  `--allow-root` needs 0.2.0 or later). The filesystem root and your home directory are never used as an
+  implicit root, so if your client starts servers there, pass `--allow-root`.
+- Paths are resolved to their real location (symlinks and `..` included) before the check. A path
+  outside the roots, a missing path, or a file instead of a directory returns a tool error.
+- `scan_project` and `explain_finding` also refuse an empty directory and one with more than 10,000
+  scannable files. They do not follow linked directories inside a root. A linked file that resolves
+  outside the allowed roots, or to something other than a regular file, is a tool error and is not read.
+- A target or Supabase SQL directory that cannot be read is a tool error. The scan summary names any other
+  unreadable directory as not analyzed.
+- An `--allow-root` directory that does not exist stops the server at startup (exit 1).
+- The server takes its configuration from command-line arguments, never from environment variables.
 
-The server scans the working directory by default; pass `path` to a tool to scan elsewhere.
+All three tools are annotated `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`,
+`openWorldHint: false`. The git commands `explain_policy_diff` runs in the target directory are
+`rev-parse`, `ls-tree`, `cat-file`, `ls-files`, and `diff-index --cached`. They run without the
+`core.fsmonitor` and clean-filter commands a repository's config can name. In a partial clone, git may
+still fetch a missing object with the repository's own remote and SSH settings, so do not allow a
+directory whose `.git/config` you do not trust. The base side reads
+`supabase/{migrations,schemas}/**/*.sql` at the base ref. The working-tree side reads the same paths from
+disk: tracked files, plus untracked files git does not ignore.
 
 ## Related
 
-- [`@aegiskit/cli`](../cli) — the same scanner on the command line and in CI (SARIF, baselines, compliance evidence).
+- [`@aegiskit/cli`](../cli) — the same scanner and diff on the command line and in CI (SARIF, baselines,
+  compliance evidence).
+- [`@aegiskit/policy-diff`](../policy-diff) — the access-diff engine and its trust contract.
 - [`@aegiskit/scanner`](../scanner) — the analysis engine.

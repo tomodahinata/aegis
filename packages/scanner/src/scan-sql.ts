@@ -6,7 +6,9 @@
 
 import { readFileSync } from 'node:fs';
 import { analysisErrorFinding } from './internal/analysis-error';
+import { planReplay } from './internal/sql/migration-chain';
 import { buildRlsModel, type SqlSource } from './internal/sql/model';
+import { sqlSourceOf } from './internal/sql-source';
 import type { SqlRule, SqlRuleContext } from './sql-rule';
 import { ALL_SQL_RULES } from './sql-rules';
 import { emptySummary, type Finding, type ScanResult } from './types';
@@ -17,7 +19,16 @@ export interface ScanSqlOptions {
   readonly rules?: readonly SqlRule[];
   /** File reader (for tests/virtual FS). Default: `fs.readFileSync`. */
   readonly readFile?: (path: string) => string;
+  /**
+   * The repository root the files live under, when known. Each file is then placed in the migration
+   * chain by its path from this root, so a directory above the repository named `supabase/migrations`
+   * cannot become the chain directory (and turn every chain file into an out-of-chain script).
+   */
+  readonly repoRoot?: string;
 }
+
+const OUT_OF_CHAIN_NOTE =
+  ' (This file is outside the timestamped migration chain: the Supabase CLI does not apply it, so this matters only if someone runs it by hand. Reported at low confidence.)';
 
 export function scanSql(options: ScanSqlOptions): ScanResult {
   const started = Date.now();
@@ -30,21 +41,31 @@ export function scanSql(options: ScanSqlOptions): ScanResult {
   const findings: Finding[] = [];
   for (const path of options.files) {
     try {
-      sources.push({ path, text: read(path) });
+      sources.push(sqlSourceOf(path, read(path), options.repoRoot));
     } catch (error) {
       findings.push(analysisErrorFinding(path, error));
     }
   }
   const model = buildRlsModel(sources);
+  // A finding located in a script beside the migration chain (archive/, HARD_RESET.sql, …) is true of the
+  // script as written, but the Supabase CLI never applies it — superseded history or an alternative setup
+  // is the common case. It stays visible (an unknown hand-run is possible) but at low confidence, so it
+  // does not fail CI unless `--strict`; the chain's own findings are untouched.
+  const outOfChain = new Set(
+    planReplay(sources)
+      .filter((unit) => unit.outOfChain)
+      .map((unit) => unit.source.path),
+  );
   for (const rule of rules) {
     const ctx: SqlRuleContext = {
       model,
       report: (input) => {
+        const besideChain = outOfChain.has(input.loc.file);
         findings.push({
           ruleId: rule.meta.id,
           severity: input.severity ?? rule.meta.severity,
-          confidence: input.confidence,
-          message: input.message,
+          confidence: besideChain ? 'low' : input.confidence,
+          message: besideChain ? `${input.message}${OUT_OF_CHAIN_NOTE}` : input.message,
           file: input.loc.file,
           range: {
             startLine: input.loc.line,

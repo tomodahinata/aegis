@@ -1,0 +1,9 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "dist",
+    "lib": ["ES2023", "WebWorker"],
+    "types": []
+  },
+  "include": ["src", "tsup.config.ts"]
+}

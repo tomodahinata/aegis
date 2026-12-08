@@ -1,7 +1,7 @@
 {
   "name": "@aegiskit/dast",
   "version": "0.0.3",
-  "description": "Dynamic application security testing for Aegis — confirms vulnerabilities against YOUR OWN running Next.js/Supabase app via bounded, non-destructive HTTP probes, and correlates them with static findings.",
+  "description": "Dynamic testing for Aegis: bounded, non-destructive HTTP probes against your own running Next.js/Supabase app, correlated with static findings.",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
@@ -26,6 +26,7 @@
     "@aegiskit/scanner": "workspace:*"
   },
   "devDependencies": {
+    "@aegiskit/net-safety": "workspace:*",
     "@types/node": "catalog:",
     "fast-check": "catalog:",
     "tsup": "catalog:",
@@ -33,7 +34,7 @@
     "vitest": "catalog:"
   },
   "engines": {
-    "node": ">=24.0.0"
+    "node": ">=22.0.0"
   },
   "keywords": [
     "security",

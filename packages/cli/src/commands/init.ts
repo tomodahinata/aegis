@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 
 const MARKER = '/* aegis:managed */';
@@ -42,7 +42,9 @@ export function planMiddlewareScaffold(cwd: string): MiddlewareScaffold {
 
   let status: ScaffoldStatus = 'absent';
   if (existing) {
-    status = readFileSync(existing, 'utf8').includes(MARKER) ? 'managed' : 'unmanaged';
+    // Never read through a link to a FIFO or device (it would block); whatever it is, it is not ours.
+    const managed = statSync(existing).isFile() && readFileSync(existing, 'utf8').includes(MARKER);
+    status = managed ? 'managed' : 'unmanaged';
   }
   return { status, target, shown, contents: MIDDLEWARE_TEMPLATE };
 }

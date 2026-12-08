@@ -45,25 +45,34 @@ export { applyTextEdits, type FilePlan, planFileFixes } from './fix';
 export { parseSource } from './internal/ast';
 export { findTaintFlows, traceOf } from './internal/dataflow';
 export type {
+  FunctionDef,
   GrantInfo,
   PolicyCommand,
   PolicyInfo,
   PolicySchema,
+  ProceduralCoverage,
   RlsModel,
+  SchemaGrantCoverage,
   SqlLocation,
   SqlSource,
   TableInfo,
+  TablePrivilege,
+  UninterpretedSeverity,
   UninterpretedStatement,
 } from './internal/sql/model';
 export { buildRlsModel } from './internal/sql/model';
-// `customCallsIn` and `PredicateClass` are part of this package's PUBLIC contract because
-// `@aegiskit/policy-diff` builds its trust allowlist and breadth lattice on them. Treat any change
-// to their shape or semantics as a breaking change for that package (and add a changeset for both).
+// `customCallsIn`, `analyzeForDiff`, `PredicateClass` and `PRIVILEGED_ROLES` are part of this
+// package's PUBLIC contract because `@aegiskit/policy-diff` builds its trust allowlist, breadth
+// lattice, and role filter on them. Treat any change to their shape or semantics as a breaking change
+// for that package (and add a changeset for both).
 export {
+  analyzeForDiff,
   customCallsIn,
+  type DisjunctAnalysis,
   effectivePolicyClass,
   type PredicateClass,
 } from './internal/sql/predicate';
+export { PRIVILEGED_ROLES } from './internal/sql/roles';
 export type {
   SinkCategory,
   TaintFlow,

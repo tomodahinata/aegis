@@ -6,6 +6,7 @@
  * (reference data) — conservative toward zero false positives, with the recall trade-off documented.
  */
 
+import { rlsProvablyOff } from '../internal/sql/model';
 import { suggestOwnerScopedPolicy } from '../internal/sql/policy-suggestion';
 import { effectivePolicyClass, isAuthenticatedOnlyGap } from '../internal/sql/predicate';
 import { appliesOnlyToPrivilegedRoles } from '../internal/sql/roles';
@@ -29,20 +30,26 @@ export const tableWithoutRls: SqlRule = {
     docsUrl: docsUrlFor('rls/table-without-rls'),
   },
   check(ctx) {
-    // A DO block / dynamic `EXECUTE` enables RLS on tables this static model cannot name
-    // (`proceduralRlsEnable`); we then cannot prove any public table is unprotected, so we suppress rather
-    // than emit a CI-blocking false positive. Fail-secure toward the zero-false-positive wedge: a rare
-    // missed table beats breaking a build on RLS enabled through a loop we cannot statically attribute.
-    if (ctx.model.proceduralRlsEnable) {
-      return;
-    }
     for (const table of ctx.model.tables.values()) {
-      if (!table.rlsEnabled) {
+      // Only a PROVABLY RLS-off table is reported (`rlsProvablyOff`). A block the replay could not
+      // evaluate may enable RLS on the tables it names (`proceduralRls`) — those are skipped and the
+      // block is reported by `rls/unanalyzed-access-sql`. A DO block / dynamic `EXECUTE` loop that
+      // enables RLS on tables chosen at run time covers every table that existed when it ran, so those
+      // are skipped too rather than emit a CI-blocking false positive; a table created after the loop,
+      // or turned off by a static DISABLE after it, is off whatever the loop did.
+      if (rlsProvablyOff(table)) {
+        const enable = `Run \`ALTER TABLE public.${table.name} ENABLE ROW LEVEL SECURITY;\``;
         ctx.report({
           loc: table.loc,
           confidence: 'high',
-          message: `Table "${table.name}" has no Row Level Security enabled — with the anon/authenticated Supabase key, any user can read and write every row.`,
-          remediation: `Run \`ALTER TABLE public.${table.name} ENABLE ROW LEVEL SECURITY;\` and add policies scoped to the caller (e.g. auth.uid() = user_id).`,
+          message:
+            table.partitionOf === undefined
+              ? `Table "${table.name}" has no Row Level Security enabled — with the anon/authenticated Supabase key, any user can read and write every row.`
+              : `Table "${table.name}", a partition of "${table.partitionOf}", has no Row Level Security enabled. The parent's policies do not apply to queries on the partition itself — with the anon/authenticated Supabase key, any user can read and write every row in it.`,
+          remediation:
+            table.partitionOf === undefined
+              ? `${enable} and add policies scoped to the caller (e.g. auth.uid() = user_id).`
+              : `${enable} (an ENABLE on the parent does not reach it). It needs no policies of its own while the app queries only "${table.partitionOf}": those queries are checked against the parent's policies.`,
           evidence: `table ${table.name}`,
         });
       }
@@ -61,10 +68,13 @@ export const securityDefinerSearchPath: SqlRule = {
   check(ctx) {
     for (const fn of ctx.model.securityDefinerFunctions) {
       if (!fn.searchPathPinned) {
+        // Later code the replay cannot apply (a pg_proc loop, an EXECUTE) may pin or drop it: still
+        // reported — never dropped on a guess — but not CI-blocking by default.
+        const maintained = fn.opaqueMaintenance;
         ctx.report({
           loc: fn.loc,
-          confidence: 'high',
-          message: `SECURITY DEFINER function "${fn.name}" does not pin search_path — a caller can shadow built-in objects in their own schema and run code as the function owner (privilege escalation).`,
+          confidence: maintained === undefined ? 'high' : 'low',
+          message: `SECURITY DEFINER function "${fn.name}" does not pin search_path — a caller can shadow built-in objects in their own schema and run code as the function owner (privilege escalation).${maintained === undefined ? '' : ` Later code Aegis cannot read (${fn.opaqueMaintenancePath ?? maintained.file}:${maintained.line}) alters or drops functions and may pin or remove this one — check it.`}`,
           remediation: `Add \`SET search_path = ''\` (or \`= public, pg_temp\`) to the function definition so name resolution can't be hijacked.`,
           evidence: `function ${fn.name}`,
         });
@@ -95,13 +105,16 @@ export const writePolicyWithoutCheck: SqlRule = {
       // Only INSERT genuinely needs WITH CHECK: it has no USING clause to fall back on. For UPDATE and
       // ALL, PostgreSQL reuses the USING expression as the WITH CHECK when it is omitted, so those are
       // safe — flagging them is a false positive (this was a real bug found validating against SpoLove).
+      // A FOR INSERT policy WITHOUT a check is INERT: PostgreSQL treats the missing check as false, so it
+      // admits no row (verified on a real engine by the policy-diff oracle). The finding stands because
+      // it is almost always a forgotten ownership check — and the tempting "fix" is `WITH CHECK (true)`.
       if (policy.command === 'insert' && !policy.hasCheck) {
         ctx.report({
           loc: policy.loc,
           confidence: 'medium',
-          message: `INSERT policy on "${policy.table}" has no WITH CHECK — an INSERT policy has no USING clause to fall back on, so any authenticated caller can insert rows that violate the intended ownership.`,
+          message: `INSERT policy on "${policy.table}" has no WITH CHECK — PostgreSQL treats the missing check as false, so this policy is inert and admits no inserts. The ownership check was most likely forgotten; adding \`WITH CHECK (true)\` to "fix" it would let any caller insert rows owned by anyone.`,
           remediation:
-            'Add `WITH CHECK (auth.uid() = user_id)` (or the appropriate ownership predicate).',
+            'Add `WITH CHECK (auth.uid() = user_id)` (or the appropriate ownership predicate), or drop the policy if inserts should stay denied.',
           evidence: `${policy.table} insert without WITH CHECK`,
         });
       }
@@ -303,7 +316,7 @@ export const anonTableGrant: SqlRule = {
       // stays ungated: it is flagged regardless of RLS state by design.
       if (grant.table !== '*') {
         const table = ctx.model.tables.get(grant.table);
-        if (!table || table.rlsEnabled || ctx.model.proceduralRlsEnable) {
+        if (!table || !rlsProvablyOff(table)) {
           continue;
         }
       }
@@ -315,6 +328,37 @@ export const anonTableGrant: SqlRule = {
         remediation:
           'Grant table privileges only to the `authenticated` role and rely on RLS policies for per-row scoping; never grant table DML to `anon`/`public` on an unprotected table.',
         evidence: `grant to ${exposed.join('/')}`,
+      });
+    }
+    // Grants on OTHER schemas (`… ON ALL TABLES IN SCHEMA auth TO anon`). The same calibration as above:
+    // a schema-wide grant is flagged regardless of RLS state; a single table only when these migrations
+    // create it without RLS — or when it is in Supabase's `auth` schema, whose platform tables (users,
+    // sessions, identities) no anonymous caller should hold privileges on. A view or a table created
+    // elsewhere has no state here and is left alone, as an unknown public table is.
+    for (const grant of ctx.model.otherSchemaGrants) {
+      const exposed = grant.roles.filter(isAnonRole);
+      if (exposed.length === 0) {
+        continue;
+      }
+      const unprotected = grant.tableRlsEnabled === false && grant.tableProceduralRls === undefined;
+      if (grant.table !== '*' && !unprotected && grant.schema !== 'auth') {
+        continue;
+      }
+      const target =
+        grant.table === '*'
+          ? `all tables in schema ${grant.schema}`
+          : `${grant.schema}.${grant.table}`;
+      const rlsNote = unprotected
+        ? ', a table these migrations leave without Row Level Security'
+        : '';
+      ctx.report({
+        loc: grant.loc,
+        confidence: 'medium',
+        // A SECURITY DEFINER function reads with its OWNER's privileges, so the grant matters exactly where
+        // the caller's privileges are checked: an exposed schema, or invoker-rights functions and views.
+        message: `Table-level GRANT to ${exposed.join('/')} on ${target}${rlsNote}. It is outside the public schema, but unauthenticated callers can use it whenever schema "${grant.schema}" is exposed through the Data API, or through any function or view that reads these tables with the caller's privileges (SECURITY INVOKER).`,
+        remediation: `Revoke it (\`REVOKE ALL ON ${grant.table === '*' ? `ALL TABLES IN SCHEMA ${grant.schema}` : target} FROM ${exposed.join(', ')};\`). If anonymous callers need part of this data, expose exactly that part through a narrowly scoped function or an RLS-protected table in the public schema.`,
+        evidence: `grant to ${exposed.join('/')} on ${target}`,
       });
     }
   },

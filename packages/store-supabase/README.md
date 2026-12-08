@@ -2,6 +2,8 @@
 
 A persistent Aegis `EventStore` backed by Supabase/Postgres, shipping a migration with **Row Level Security enabled by default**.
 
+> New to Aegis? Start with the CLI: `npx @aegiskit/cli scan` (and `npx @aegiskit/cli diff --base origin/main` for Supabase RLS access changes) — see [`@aegiskit/cli`](https://github.com/tomodahinata/aegis/tree/main/packages/cli#readme).
+
 ## Install + migrate
 
 ```bash

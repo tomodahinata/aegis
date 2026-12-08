@@ -5,7 +5,7 @@
  * global deadline. Probes never see this directly — the HTTP client acquires a slot per request.
  */
 
-import type { Budget, RequestLedger } from '../safety/budget';
+import type { Budget, RequestLedger } from './budget';
 
 class Semaphore {
   private available: number;

@@ -1,4 +1,5 @@
-import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 
 /**
  * Resolve the directory a command should operate on.
@@ -18,4 +19,26 @@ export function resolveRoot(
 ): string {
   const base = cwdFlag ?? processCwd;
   return positionalPath !== undefined ? resolve(base, positionalPath) : base;
+}
+
+/**
+ * The repository root containing `start`: the nearest ancestor (inclusive) holding a `.git` entry — a
+ * directory in a normal clone, a file in a worktree or submodule. `undefined` outside any repository.
+ *
+ * Why it matters: GitHub resolves SARIF locations and `::error file=` annotations against the checkout
+ * root, not the step's working directory. Scanning `apps/web` and reporting `src/x.ts` would point every
+ * alert at a file that does not exist; anchoring on this root yields `apps/web/src/x.ts`.
+ */
+export function findRepoRoot(start: string): string | undefined {
+  let dir = resolve(start);
+  for (;;) {
+    if (existsSync(join(dir, '.git'))) {
+      return dir;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) {
+      return undefined;
+    }
+    dir = parent;
+  }
 }

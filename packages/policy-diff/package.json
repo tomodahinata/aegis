@@ -1,7 +1,7 @@
 {
   "name": "@aegiskit/policy-diff",
   "version": "0.1.0",
-  "description": "Semantic access diff for Supabase RLS migrations: turns two migration states into a plain-English access delta (who can newly read/write what), fail-safe by design — for PR review, CI gating, and change-management evidence.",
+  "description": "Semantic access diff for Supabase RLS migrations: who can newly read or write what. Static, no DB credentials; unmodeled changes flagged for review.",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
@@ -26,6 +26,7 @@
     "@aegiskit/scanner": "workspace:*"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "0.6.1",
     "@types/node": "catalog:",
     "fast-check": "catalog:",
     "tsup": "catalog:",
@@ -33,17 +34,20 @@
     "vitest": "catalog:"
   },
   "engines": {
-    "node": ">=24.0.0"
+    "node": ">=22.0.0"
   },
   "keywords": [
-    "security",
     "supabase",
     "rls",
     "row-level-security",
+    "postgres",
     "policy-diff",
     "access-control",
+    "authorization",
+    "migrations",
+    "code-review",
     "ci",
-    "appsec"
+    "security"
   ],
   "author": "tomodahinata",
   "homepage": "https://github.com/tomodahinata/aegis/tree/main/packages/policy-diff#readme",

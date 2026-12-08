@@ -293,16 +293,32 @@ describe('buildRlsModel — REVOKE final-state semantics (fail-secure)', () => {
     expect(m.grants).toEqual([expect.objectContaining({ roles: ['authenticated'] })]);
   });
 
-  it('a PARTIAL revoke keeps the grant (privilege state is not modeled) and records uninterpreted', () => {
+  it('B9: a PARTIAL revoke subtracts exactly the revoked privilege (privilege sets are modeled)', () => {
     const m = model(`
       create table public.stats (id uuid);
       grant select, update on public.stats to anon;
       revoke update on public.stats from anon;
     `);
-    expect(m.grants).toEqual([expect.objectContaining({ table: 'stats', roles: ['anon'] })]);
-    expect(m.uninterpreted).toEqual([
-      expect.objectContaining({ kind: 'revoke-partial', table: 'stats' }),
+    expect(m.grants).toEqual([
+      expect.objectContaining({ table: 'stats', roles: ['anon'], privileges: ['select'] }),
     ]);
+    expect(m.uninterpreted).toEqual([]);
+  });
+
+  it('an UNREADABLE revoke on a table keeps the grant and records revoke-partial (fail closed)', () => {
+    const m = model(`
+      create table public.stats (id uuid);
+      grant select, update on public.stats to anon;
+      revoke frobnicate on public.stats from anon;
+    `);
+    expect(m.grants).toEqual([
+      expect.objectContaining({
+        table: 'stats',
+        roles: ['anon'],
+        privileges: ['select', 'update'],
+      }),
+    ]);
+    expect(m.uninterpreted).toEqual([expect.objectContaining({ kind: 'revoke-partial' })]);
   });
 
   it('a schema-wide REVOKE ALL strips the role from per-table AND schema-wide grants', () => {
@@ -456,4 +472,319 @@ describe('scanSql — behavior freeze: storage policies produce ZERO rule findin
     `;
     expect(scanSql({ files: ['/m/0001.sql'], readFile: () => sql }).findings).toEqual([]);
   });
+});
+
+describe('buildRlsModel — 0.4 fail-open regressions (B*)', () => {
+  const kinds = (m: RlsModel) => m.uninterpreted.map((u) => `${u.kind}/${u.severity}`);
+
+  it('B1: FORCE alone never enables RLS; ENABLE, FORCE in one statement does', () => {
+    expect(
+      model(
+        'create table public.n (id int); alter table public.n force row level security;',
+      ).tables.get('n')?.rlsEnabled,
+    ).toBe(false);
+    expect(
+      model(
+        'create table public.n (id int); alter table public.n enable row level security, force row level security;',
+      ).tables.get('n')?.rlsEnabled,
+    ).toBe(true);
+  });
+
+  it('B2: every comma-separated ALTER TABLE action is applied (the DISABLE after ADD COLUMN)', () => {
+    const m = model(`create table public.t (id int); alter table public.t enable row level security;
+      alter table public.t add column user_id uuid, disable row level security;`);
+    expect(m.tables.get('t')?.rlsEnabled).toBe(false);
+  });
+
+  it('B3: unquoted names fold to lower case; quoted names keep their case', () => {
+    const m = model(`create table public.t (id int); ALTER TABLE PUBLIC.T ENABLE ROW LEVEL SECURITY;
+      create table public."Mixed" (id int);
+      create policy p on public.T for select using (true);`);
+    expect(m.tables.get('t')?.rlsEnabled).toBe(true);
+    expect(m.tables.get('Mixed')?.rlsEnabled).toBe(false);
+    expect(m.policies[0]?.table).toBe('t');
+  });
+
+  it('B4: procedural coverage is order-aware (covered only for tables created BEFORE the DO-loop)', () => {
+    const loop = `do $$ declare r record; begin for r in select tablename from pg_tables where schemaname = 'public' loop
+      execute format('alter table %I enable row level security', r.tablename); end loop; end $$;`;
+    const m = model(
+      `create table public.before_loop (id int); ${loop} create table public.after_loop (id int);`,
+    );
+    expect(m.tables.get('before_loop')?.proceduralRls).toBe('covered');
+    expect(m.tables.get('after_loop')?.proceduralRls).toBeUndefined();
+    expect(m.proceduralRlsEnable).toBe(true); // the scanner's suppression latch is unchanged
+  });
+
+  it('B4: a function-body enable (event-trigger style) only makes coverage "unknown"', () => {
+    const m = model(`create function public.auto() returns event_trigger language plpgsql as $$
+      begin execute format('alter table %s enable row level security', 'x'); end $$;
+      create table public.later (id int);`);
+    expect(m.tables.get('later')?.proceduralRls).toBe('unknown');
+  });
+
+  it('B8/B18/B19/B24: the policy header comes from the header, never the name or a comment', () => {
+    const m = model(`create table public.t (id int, user_id uuid);
+      create policy "owners for select" on public.t for all to authenticated using (auth.uid() = user_id);
+      create policy "Enable read access for all users" on public.t for select using (true);
+      create policy c on public.t -- for select to anon
+        for update to authenticated using (auth.uid() = user_id);
+      create policy "using (true)" on public.t for delete to authenticated using (auth.uid() = user_id);`);
+    expect(m.policies.map((p) => [p.name, p.command, p.roles, p.usingExpr])).toEqual([
+      ['owners for select', 'all', ['authenticated'], 'auth.uid() = user_id'],
+      // Policy names are case-folded even when quoted (pre-existing identity rule, kept for fingerprints).
+      ['enable read access for all users', 'select', [], 'true'],
+      ['c', 'update', ['authenticated'], 'auth.uid() = user_id'],
+      ['using (true)', 'delete', ['authenticated'], 'auth.uid() = user_id'],
+    ]);
+  });
+
+  it('an unparseable policy header is recorded high, never guessed', () => {
+    const m = model(
+      'create table public.t (id int); create policy p on public.t for everything using (true);',
+    );
+    expect(m.policies).toEqual([]);
+    expect(kinds(m)).toContain('policy-statement/high');
+  });
+
+  it('B10: a multi-table GRANT is modeled per table, with GRANTED BY stripped', () => {
+    const m = model(`create table public.a (id int); create table public.b (id int);
+      grant select on table public.a, public.b to anon granted by postgres;`);
+    expect(m.grants.map((g) => [g.table, g.roles, g.privileges])).toEqual([
+      ['a', ['anon'], ['select']],
+      ['b', ['anon'], ['select']],
+    ]);
+  });
+
+  it('B11: ALTER DEFAULT PRIVILEGES … TO anon is a high uninterpreted statement', () => {
+    expect(
+      kinds(model('alter default privileges in schema public grant all on tables to anon;')),
+    ).toEqual(['default-privileges/high']);
+  });
+
+  it('B12: RENAME TO re-keys the table, its policies and its grants', () => {
+    const m = model(`create table public.t (id int); alter table public.t enable row level security;
+      create policy p on public.t for select using (true); grant select on public.t to anon;
+      alter table public.t rename to t_old;`);
+    expect(m.tables.has('t')).toBe(false);
+    expect(m.tables.get('t_old')?.rlsEnabled).toBe(true);
+    expect(m.policies[0]?.table).toBe('t_old');
+    expect(m.grants[0]?.table).toBe('t_old');
+  });
+
+  it('B13/B20: DROP TABLE (comma list) removes each table with its policies and grants', () => {
+    const m = model(`create table public.a (id int); create table public.b (id int);
+      alter table public.b enable row level security;
+      create policy p on public.b for select using (true); grant select on public.b to anon;
+      drop table if exists public.a, public.b cascade;
+      create table public.b (id int);`);
+    expect(m.tables.has('a')).toBe(false);
+    expect(m.tables.get('b')?.rlsEnabled).toBe(false);
+    expect(m.policies).toEqual([]);
+    expect(m.grants).toEqual([]);
+  });
+
+  it('B14: function definitions carry a body digest and the helpers they call', () => {
+    const a =
+      model(`create function public.b(p int) returns boolean language sql as $$ select p = 1 $$;
+      create function public.a(p int) returns boolean language sql as $$ select public.b(p) $$;`);
+    const b =
+      model(`create function public.b(p int) returns boolean language sql as $$ select true $$;
+      create function public.a(p int) returns boolean language sql as $$ select public.b(p) $$;`);
+    expect(a.functionDefs.get('public.a')?.calls).toEqual(['public.b']);
+    expect(a.functionDefs.get('public.a')?.digest).toBe(b.functionDefs.get('public.a')?.digest);
+    expect(a.functionDefs.get('public.b')?.digest).not.toBe(b.functionDefs.get('public.b')?.digest);
+  });
+
+  it('counts overloads per name: a name-level judgement covers one signature only', () => {
+    const m =
+      model(`create function public.f(p int) returns boolean language sql as $$ select true $$;
+      create function public.f(p text) returns boolean language sql as $$ select true $$;
+      create or replace function public.f(p int) returns boolean language sql as $$ select false $$;
+      create function public.g() returns boolean language sql as $$ select true $$;`);
+    expect(m.functionDefs.get('public.f')?.overloads).toBe(2);
+    expect(m.functionDefs.get('public.g')?.overloads).toBe(1);
+  });
+
+  it('keeps SECURITY DEFINER after a body whose nested dollar quote holds an apostrophe (re-review G)', () => {
+    const m = model(`create table public.t (id int, note text);
+      create function public.dump_t() returns setof public.t language plpgsql as $$
+        begin raise notice $m$ it's $m$; return query select * from public.t where note <> '--'; end
+      $$ security definer;`);
+    expect(m.functionDefs.get('public.dump_t')?.isDefiner).toBe(true);
+    expect(m.securityDefinerFunctions.map((f) => f.name)).toEqual(['dump_t']);
+  });
+
+  it('B15: views, public buckets, role attributes and EXECUTE grants are recorded, not dropped', () => {
+    expect(kinds(model('create view public.v as select 1;'))).toEqual(['view/high']);
+    expect(
+      kinds(model('create view public.v with (security_invoker = true) as select 1;')),
+    ).toEqual([]);
+    expect(kinds(model("update storage.buckets set public = true where id = 'x';"))).toEqual([
+      'storage-bucket/high',
+    ]);
+    expect(kinds(model('alter role authenticated bypassrls;'))).toEqual(['role-attribute/high']);
+    expect(kinds(model('grant execute on function public.f() to anon;'))).toEqual([
+      'execute-grant/notice',
+    ]);
+  });
+
+  it('B16: DISABLE on a non-public table is recorded high (the model does not track it)', () => {
+    expect(kinds(model('alter table storage.objects disable row level security;'))).toEqual([
+      'rls-unmodeled-schema/high',
+    ]);
+  });
+
+  it('B21/B22: privileged membership and OWNER TO an API role are recorded high', () => {
+    expect(kinds(model('grant service_role to authenticated;'))).toEqual(['role-membership/high']);
+    expect(
+      kinds(model('create table public.t (id int); alter table public.t owner to authenticated;')),
+    ).toEqual(['table-owner/high']);
+    expect(
+      kinds(model('create table public.t (id int); alter table public.t owner to postgres;')),
+    ).toEqual([]);
+  });
+
+  it('F0: uninterpreted statements carry a digest that ignores formatting but not content', () => {
+    const a = model('alter table public.t no force row level security;').uninterpreted[0];
+    const b = model('ALTER TABLE  public.t\n NO FORCE row level security; -- note')
+      .uninterpreted[0];
+    const c = model("update storage.buckets set public = false where id = 'x';").uninterpreted[0];
+    const d = model("update storage.buckets set public = true where id = 'x';").uninterpreted[0];
+    expect(a?.digest).toBe(b?.digest);
+    expect(c?.digest).not.toBe(d?.digest);
+  });
+});
+
+// 2026-12 review (perf): a REVOKE scanned every grant entry ever made, and a DROP / RENAME of a table
+// every policy and grant — a long history (the per-table `grant …; revoke …` hardening pattern, a reset
+// of many tables) grew quadratically. Each now touches only its own table's entries. Measured as the
+// RATIO of two sizes, interleaved and best of three, so a slow or loaded machine slows both sides alike:
+// on this history 8x the tables cost ~8x the time, where the quadratic version took ~35x.
+describe('buildRlsModel — cost grows linearly with the history', () => {
+  const ROLES = 'authenticated, anon, r1, r2, r3, r4, r5, r6';
+  const history = (n: number): string => {
+    const out: string[] = [];
+    for (let i = 0; i < n; i += 1) {
+      out.push(`create table public.t${i} (id int, user_id uuid); alter table public.t${i} enable row level security;
+        create policy own on public.t${i} for select using (auth.uid() = user_id);
+        grant select, insert, update, delete on public.t${i} to ${ROLES};
+        revoke delete on public.t${i} from ${ROLES};
+        revoke all on public.t${i} from anon, r1, r2, r3;`);
+    }
+    for (let i = 0; i < n; i += 1) {
+      out.push(
+        i % 2 === 0 ? `alter table public.t${i} rename to r${i};` : `drop table public.t${i};`,
+      );
+    }
+    return out.join('\n');
+  };
+  const elapsed = (sql: string): number => {
+    const started = process.cpuUsage().user / 1000;
+    model(sql);
+    return process.cpuUsage().user / 1000 - started;
+  };
+
+  it('REVOKE, DROP TABLE and RENAME over 8x the tables cost under 20x the time', () => {
+    const small = history(500);
+    const large = history(4000);
+    elapsed(small); // warm-up: JIT and regex caches
+    let fastestSmall = Number.POSITIVE_INFINITY;
+    let fastestLarge = Number.POSITIVE_INFINITY;
+    for (let run = 0; run < 3; run += 1) {
+      fastestSmall = Math.min(fastestSmall, elapsed(small));
+      fastestLarge = Math.min(fastestLarge, elapsed(large));
+    }
+    expect(fastestLarge / fastestSmall).toBeLessThan(20);
+    // The final state is still exact: renamed tables keep their policy and grants, dropped ones lose them.
+    const m = model(history(4));
+    expect([...m.tables.keys()].sort()).toEqual(['r0', 'r2']);
+    expect(m.policies.map((p) => p.table).sort()).toEqual(['r0', 'r2']);
+    expect(
+      m.grants.map((g) => `${g.table}:${[...g.roles].sort().join()}:${g.privileges.join()}`).sort(),
+    ).toEqual([
+      'r0:authenticated,r4,r5,r6:insert,select,update',
+      'r2:authenticated,r4,r5,r6:insert,select,update',
+    ]);
+  }, 60_000);
+});
+
+// One long statement that repeats the start of a pattern with no `;`, inside a routine body, a DO block
+// or an EXECUTE string. Patterns of the form `head[^;]*?tail` restarted at every head and scanned to the
+// end of the statement each time, and the routine reader re-masked the rest of the body at every CREATE
+// FUNCTION head: an adversarial migration of a few hundred KB stalled the CI check for minutes. Each
+// pattern now reads a statement once. Measured as the RATIO of two sizes, interleaved and best of three
+// after a warm-up (as above): 8x the text costs about 8x the time, where the old scans took 64x and more.
+describe('buildRlsModel — a statement that repeats a pattern head costs linear time', () => {
+  const plpgsql = (body: string): string =>
+    `create function public.f() returns void language plpgsql as $f$\nbegin\n${body}\nend\n$f$;`;
+  const sqlFunction = (body: string): string =>
+    `create function public.g() returns void language sql as $g$\n${body}\n$g$;`;
+  const doBlock = (body: string): string => `do $d$\nbegin\n${body}\nend\n$d$;`;
+  const filled = (unit: string, bytes: number): string =>
+    unit.repeat(Math.ceil(bytes / unit.length));
+  const literal = (unit: string, bytes: number): string => `'${filled(unit, bytes)}'`;
+  const elapsed = (sql: string): number => {
+    const started = process.cpuUsage().user / 1000;
+    model(sql);
+    return process.cpuUsage().user / 1000 - started;
+  };
+  const cases: readonly (readonly [string, (bytes: number) => string])[] = [
+    [
+      'a FOR … IN SELECT head in routine maintenance',
+      (n) => plpgsql(`execute 'drop function ' || x;\nperform ${literal('for a in select ', n)};`),
+    ],
+    [
+      'an aggregate head in routine maintenance',
+      (n) => plpgsql(`execute 'drop function ' || x;\nperform ${literal('string_agg( ', n)};`),
+    ],
+    [
+      'a FOREACH head after a loop over the routine catalog',
+      (n) =>
+        plpgsql(
+          `for r in select oid from pg_proc loop execute 'drop function ' || r.oid; end loop;\nperform ${literal('foreach x ', n)};`,
+        ),
+    ],
+    ['an ALTER FUNCTION head', (n) => plpgsql(`perform ${literal('alter function x ', n)};`)],
+    ['a GRANT head in an EXECUTE string', (n) => doBlock(`execute ${literal('grant x ', n)};`)],
+    ['a GRANT head in a routine body', (n) => plpgsql(`perform ${literal('grant x ', n)};`)],
+    ['a CREATE FUNCTION head in a routine body', (n) => plpgsql(filled('create function f ', n))],
+    ['a CREATE FUNCTION head in a DO block', (n) => doBlock(filled('create function f ', n))],
+    ['a CREATE ROLE head', (n) => doBlock(`execute ${literal('create role x ', n)};`)],
+    ['an ALTER TABLE head', (n) => plpgsql(filled('alter table x ', n))],
+    ['an ALTER INDEX head', (n) => plpgsql(filled('alter index x ', n))],
+    ['an ALTER TYPE head', (n) => plpgsql(filled('alter type x ', n))],
+    ['a SELECT head in a SQL-language body', (n) => sqlFunction(filled('select x ', n))],
+    ['a DROP in an ALTER TABLE', (n) => `alter table public.t ${filled('drop ', n)};`],
+    // A long stripped comment leaves such a run.
+    ['a whitespace run in a DROP TABLE list', (n) => `drop table public.t${' '.repeat(n)}x;`],
+    ['a whitespace run before CASCADE', (n) => `drop table public.t${' '.repeat(n)}cascade;`],
+    [
+      'a whitespace run in a DROP FUNCTION list',
+      (n) => `drop function public.f()${' '.repeat(n)}x;`,
+    ],
+    [
+      'the rows of an INSERT, with a routine that runs its argument',
+      (n) =>
+        `create table public.t (id int, s text); ${plpgsql('execute x;')}
+         insert into public.t (id, s) values ${filled("(1, 'a (b)'), ", n)}(1, 'a');`,
+    ],
+  ];
+
+  it.each(cases)(
+    '%s: 8x the text costs under 20x the time',
+    (_name, statement) => {
+      const small = statement(16 * 1024);
+      const large = statement(128 * 1024);
+      elapsed(small); // warm-up: JIT and regex caches
+      let fastestSmall = Number.POSITIVE_INFINITY;
+      let fastestLarge = Number.POSITIVE_INFINITY;
+      for (let run = 0; run < 3; run += 1) {
+        fastestSmall = Math.min(fastestSmall, elapsed(small));
+        fastestLarge = Math.min(fastestLarge, elapsed(large));
+      }
+      expect(fastestLarge / fastestSmall).toBeLessThan(20);
+    },
+    120_000,
+  );
 });

@@ -10,8 +10,17 @@ updates:
       day: monday
     open-pull-requests-limit: 10
     groups:
+      # vitest and its coverage provider must move together: a vitest major with a stale
+      # @vitest/coverage-v8 breaks the coverage run ("Expected string coverage payload", #34).
+      vitest:
+        patterns: ["vitest", "@vitest/*", "vite"]
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      # @types/node is pinned to the lowest supported Node major (engines floor) so the types forbid
+      # APIs our users' runtimes lack. Bump it deliberately with the engines floor, never automatically.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     commit-message:
       prefix: "chore(deps)"
       prefix-development: "chore(deps-dev)"

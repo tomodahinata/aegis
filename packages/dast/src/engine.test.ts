@@ -1,6 +1,9 @@
+import { readFileSync } from 'node:fs';
+import { docsUrlFor, toJson, toSarif } from '@aegiskit/scanner';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type ProbeOptions, probe } from './engine';
 import {
+  ALL_PROBES,
   authRequired,
   cookieFlags,
   errorDisclosure,
@@ -13,6 +16,7 @@ import {
   ssrf,
 } from './probes/registry';
 import type { DynamicFinding, IdentityConfig, Probe } from './probes/types';
+import { toScanResult } from './report';
 import { type MockTarget, startMockTarget } from './testing/mock-target';
 
 let mock: MockTarget;
@@ -136,6 +140,34 @@ describe('dry-run is inert', () => {
     expect(mock.requestCount()).toBe(before); // not a single request reached the target
     expect(result.plan.length).toBeGreaterThan(0);
   });
+
+  it('reports NO findings: the planning response is not an observation of the target', async () => {
+    // Without the dry-run guard, securityHeaders "finds" a missing CSP in the planning client's empty
+    // response and the rate-limit probe "observes" no 429 — evidence fabricated from zero requests.
+    const result = await probe({
+      origin: mock.origin,
+      targets: [`${mock.origin}/headers-missing`],
+      probes: [securityHeaders, missingRateLimit, cookieFlags],
+      mode: 'dry-run',
+      budget: FAST,
+    });
+    expect(result.plan.length).toBeGreaterThan(0);
+    expect(result.dynamicFindings).toEqual([]);
+    expect(result.findings).toEqual([]);
+  });
+});
+
+describe('probe registry ↔ docs', () => {
+  // The scanner's coverage matrix hand-lists the probes (the scanner must not import dast), so a probe
+  // added here without a matrix row would ship with a dead docs link. Guard it from this side.
+  it('documents every built-in probe with an anchor in docs/coverage.md', () => {
+    const doc = readFileSync(new URL('../../../docs/coverage.md', import.meta.url), 'utf8');
+    for (const candidate of ALL_PROBES) {
+      expect(candidate.meta.docsUrl).toBe(docsUrlFor(candidate.meta.id));
+      const fragment = new URL(candidate.meta.docsUrl).hash.slice(1);
+      expect(doc).toContain(`<a name="${fragment}"></a>`);
+    }
+  });
 });
 
 describe('scope confinement at the engine level', () => {
@@ -148,5 +180,158 @@ describe('scope confinement at the engine level', () => {
     });
     expect(result.targets).toHaveLength(0);
     expect(result.requestsSent).toBe(0);
+  });
+});
+
+describe('a credential in a target URL never reaches the report (JSON / SARIF are uploaded by CI)', () => {
+  // Assembled from pieces with fake bodies: a JWT-shaped value, plus opaque values that only a
+  // credential-named parameter can identify.
+  const FAKE_JWT = ['eyJFAKEheader1', 'FAKEpayload1', 'FAKEsig1'].join('.');
+  const OPAQUE = 'opaqueFAKE123';
+
+  async function rendered(
+    options: Partial<ProbeOptions>,
+  ): Promise<{ text: string; count: number }> {
+    const result = await probe({ origin: mock.origin, budget: FAST, ...options });
+    const report = toScanResult(result.findings, 0);
+    const text = [
+      toJson(report),
+      JSON.stringify(toSarif(report)),
+      JSON.stringify(result.dynamicFindings),
+    ].join('\n');
+    return { text, count: result.dynamicFindings.length };
+  }
+
+  it('masks a token in an explicit target query in the route, message, and HTTP exchange', async () => {
+    const { text, count } = await rendered({
+      targets: [`${mock.origin}/headers-missing?access_token=${FAKE_JWT}&sig=${OPAQUE}`],
+      probes: [securityHeaders],
+    });
+    expect(count).toBeGreaterThan(0);
+    expect(text).not.toContain(FAKE_JWT);
+    expect(text).not.toContain(OPAQUE);
+    expect(text).toContain('access_token=[REDACTED]');
+  });
+
+  it('still matches a protected path with a query, then masks its token in the report', async () => {
+    const path = `/protected-open?token=${OPAQUE}`;
+    const { text, count } = await rendered({
+      targets: [`${mock.origin}${path}`],
+      probes: [authRequired],
+      mode: 'active',
+      identities: { identities: [], protectedPaths: [path] },
+    });
+    expect(count).toBe(1);
+    expect(text).not.toContain(OPAQUE);
+  });
+
+  it('masks a signed-URL token in an IDOR object path (message, evidence, exchange)', async () => {
+    const identities: IdentityConfig = {
+      identities: [
+        {
+          label: 'alice',
+          auth: { kind: 'cookie', cookie: 'who=alice' },
+          ownsObjectAt: [`/obj/1?token=${FAKE_JWT}`],
+        },
+        { label: 'bob', auth: { kind: 'cookie', cookie: 'who=bob' } },
+      ],
+    };
+    const { text, count } = await rendered({
+      targets: [`${mock.origin}/obj/1`],
+      probes: [idor],
+      mode: 'active',
+      identities,
+    });
+    expect(count).toBe(1);
+    expect(text).not.toContain(FAKE_JWT);
+  });
+
+  /** A custom probe that reports `finding` verbatim — it bypasses every built-in finding helper. */
+  const reporting = (finding: Omit<DynamicFinding, 'probeId' | 'owasp' | 'docsUrl'>): Probe => ({
+    meta: {
+      id: 'custom/leaky',
+      title: 'custom',
+      severity: 'HIGH',
+      owasp: 'A01:2021 Broken Access Control',
+      blastRadius: 'passive',
+      docsUrl: 'https://example.invalid/custom',
+    },
+    appliesTo: () => true,
+    run(ctx) {
+      ctx.report({
+        ...finding,
+        probeId: 'custom/leaky',
+        owasp: 'A01:2021 Broken Access Control',
+        docsUrl: 'https://example.invalid/custom',
+      });
+      return Promise.resolve();
+    },
+  });
+
+  it('masks every free-text field of a finding a custom probe reports directly', async () => {
+    const leak = `${FAKE_JWT} /cb?token=${OPAQUE}`;
+    const { text, count } = await rendered({
+      targets: [`${mock.origin}/headers-missing`],
+      probes: [
+        reporting({
+          severity: 'HIGH',
+          confidence: 'high',
+          message: `message ${leak}`,
+          remediation: `remediation ${leak}`,
+          routePath: `/r?token=${OPAQUE}`,
+          evidence: `evidence ${leak}`,
+          target: {
+            kind: 'http-request',
+            method: 'GET',
+            path: `/r?token=${OPAQUE}`,
+            request: { headers: { cookie: `sid=${OPAQUE}`, 'x-note': FAKE_JWT }, body: leak },
+            response: { status: 200, headers: { location: `/cb?code=${OPAQUE}` }, body: leak },
+          },
+        }),
+      ],
+    });
+    expect(count).toBe(1);
+    expect(text).not.toContain(FAKE_JWT);
+    expect(text).not.toContain(OPAQUE);
+  });
+
+  it("masks the operator's own identity credentials by value, even with no recognisable shape", async () => {
+    const SESSION = 'sessFAKEnotReal9';
+    const BEARER = 'bearerFAKEnotReal9';
+    const HEADER = 'headerFAKEnotReal9';
+    const identities: IdentityConfig = {
+      identities: [
+        { label: 'alice', auth: { kind: 'cookie', cookie: `theme=dark; sid=${SESSION}` } },
+        { label: 'bob', auth: { kind: 'bearer', token: BEARER } },
+        { label: 'carol', auth: { kind: 'header', name: 'x-api-key', value: HEADER } },
+      ],
+    };
+    const echoed = `debug: theme=dark sid=${SESSION} auth Bearer ${BEARER} key ${HEADER}`;
+    const { text, count } = await rendered({
+      targets: [`${mock.origin}/headers-missing`],
+      identities,
+      probes: [
+        reporting({
+          severity: 'HIGH',
+          confidence: 'high',
+          message: echoed,
+          remediation: 'fix it',
+          routePath: '/r',
+          evidence: echoed,
+          target: {
+            kind: 'http-request',
+            method: 'GET',
+            path: '/r',
+            response: { status: 200, body: echoed },
+          },
+        }),
+      ],
+    });
+    expect(count).toBe(1);
+    for (const secret of [SESSION, BEARER, HEADER]) {
+      expect(text).not.toContain(secret);
+    }
+    // A short cookie value is left alone: masking `dark` would corrupt unrelated text.
+    expect(text).toContain('debug: theme=dark');
   });
 });

@@ -80,14 +80,15 @@ export interface Rule {
 export const PROJECT_URL = 'https://github.com/tomodahinata/aegis';
 
 /**
- * Build a docs URL for a rule id. Every rule is documented as one row (keyed by
- * its verbatim id) in the coverage matrix, so we deep-link to that section.
- *
- * `ruleId` is intentionally unused for now: no per-rule pages exist yet, and a
- * rule-specific fragment would not match any heading — GitHub would silently
- * scroll to the top. A correct, always-resolving link beats a dead one
- * (fail-safe). When per-rule docs land, restore the id here and nowhere else.
+ * The HTML anchor name of a rule's row in `docs/coverage.md` (`rls/anon-writable` → `rule-rls-anon-writable`).
+ * The coverage generator emits `<a name="…">` with exactly this value in each rule's cell, and its test
+ * asserts every known rule id has a unique anchor — so a link built here can never silently miss its row.
  */
-export function docsUrlFor(_ruleId: string): string {
-  return `${PROJECT_URL}/blob/main/docs/coverage.md#rules`;
+export function ruleAnchor(ruleId: string): string {
+  return `rule-${ruleId.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}`;
+}
+
+/** Deep link to a rule's row in the generated coverage matrix (see `ruleAnchor`). */
+export function docsUrlFor(ruleId: string): string {
+  return `${PROJECT_URL}/blob/main/docs/coverage.md#${ruleAnchor(ruleId)}`;
 }

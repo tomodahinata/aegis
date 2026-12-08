@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createLedger, DEFAULT_BUDGET } from '../safety/budget';
+import { createLedger, DEFAULT_BUDGET } from './budget';
 import { createRequestGate } from './scheduler';
 
 const fast = { ...DEFAULT_BUDGET, minIntervalMs: 0 };

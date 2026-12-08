@@ -1,6 +1,8 @@
 # @aegiskit/next
 
-Next.js (App Router) security adapters for [Aegis](https://github.com/your-org/aegis). One middleware file gives you a hardened, nonce-based CSP, security headers, rate limiting, and origin/CSRF protection.
+Next.js (App Router) security adapters for [Aegis](https://github.com/tomodahinata/aegis). One middleware file gives you a hardened, nonce-based CSP, security headers, rate limiting, and origin/CSRF protection.
+
+> New to Aegis? Start with the CLI: `npx @aegiskit/cli scan` (and `npx @aegiskit/cli diff --base origin/main` for Supabase RLS access changes) — see [`@aegiskit/cli`](https://github.com/tomodahinata/aegis/tree/main/packages/cli#readme).
 
 > **Honest scope:** this closes the common, high-impact gaps automatically; it does not make your app "completely secure". Pair it with `@aegiskit/scanner` (for what a library can't auto-fix) and sound authorization design.
 

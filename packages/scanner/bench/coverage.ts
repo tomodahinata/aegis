@@ -14,6 +14,8 @@
 import { writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ruleAnchor } from '../src/rule';
+import { type CatalogRule, catalogRuleIds, SUPPLEMENTARY_RULES } from '../src/rule-catalog';
 import { ALL_RULES } from '../src/rules';
 import { ALL_SQL_RULES } from '../src/sql-rules';
 import type { Severity } from '../src/types';
@@ -64,7 +66,77 @@ const RULE_ANALYSIS: Readonly<Record<string, AnalysisKind>> = {
   'crypto/weak-hash': 'heuristic',
   'crypto/non-constant-time-compare': 'heuristic',
   'authz/missing-access-filter': 'heuristic',
+  // A review prompt where the RLS model could not interpret the SQL: no verdict, low confidence.
+  'rls/unanalyzed-access-sql': 'heuristic',
 };
+
+/**
+ * The dynamic probes shipped by `@aegiskit/dast`, hand-maintained HERE because the scanner must not depend
+ * on dast (dast depends on the scanner). Drift is caught from the other side: dast's test asserts every
+ * `ALL_PROBES` id has its anchor in the committed `docs/coverage.md`.
+ */
+const DAST_PROBES: ReadonlyArray<CatalogRule & { readonly mode: 'passive' | 'active' }> = [
+  {
+    id: 'dast/security-headers',
+    title: 'Security response header missing at runtime',
+    severity: 'HIGH',
+    mode: 'passive',
+  },
+  {
+    id: 'dast/cookie-flags',
+    title: 'Session cookie missing a security flag',
+    severity: 'MEDIUM',
+    mode: 'passive',
+  },
+  {
+    id: 'dast/error-disclosure',
+    title: 'Server leaks an internal stack trace / error detail',
+    severity: 'MEDIUM',
+    mode: 'passive',
+  },
+  {
+    id: 'dast/open-redirect',
+    title: 'Open redirect to an attacker-controlled host',
+    severity: 'MEDIUM',
+    mode: 'passive',
+  },
+  {
+    id: 'dast/reflected-xss',
+    title: 'Reflected cross-site scripting',
+    severity: 'HIGH',
+    mode: 'passive',
+  },
+  {
+    id: 'dast/sql-injection',
+    title: 'SQL injection (runtime-confirmed)',
+    severity: 'BLOCKER',
+    mode: 'passive',
+  },
+  {
+    id: 'dast/ssrf',
+    title: 'Server-side request forgery (runtime-confirmed)',
+    severity: 'HIGH',
+    mode: 'passive',
+  },
+  {
+    id: 'dast/missing-rate-limit',
+    title: 'No rate limit observed',
+    severity: 'MEDIUM',
+    mode: 'passive',
+  },
+  {
+    id: 'dast/auth-required',
+    title: 'Protected route reachable without authentication',
+    severity: 'HIGH',
+    mode: 'active',
+  },
+  {
+    id: 'dast/idor',
+    title: 'Insecure direct object reference (cross-identity read)',
+    severity: 'BLOCKER',
+    mode: 'active',
+  },
+];
 
 /** Human category, derived from the rule-id namespace (single source: the id). */
 const CATEGORY: Readonly<Record<string, string>> = {
@@ -111,6 +183,14 @@ export function allRuleIds(): readonly string[] {
   return [...ALL_RULES.map((r) => r.meta.id), ...ALL_SQL_RULES.map((r) => r.meta.id)];
 }
 
+/**
+ * Every finding id the matrix documents with an anchor (rules, supplementary ids, DAST probes) — the
+ * authority for the anchor tests, and exactly the ids `docsUrlFor` is expected to resolve.
+ */
+export function documentedIds(): readonly string[] {
+  return [...catalogRuleIds(), ...DAST_PROBES.map((p) => p.id)];
+}
+
 /** The classification keys — so the test can assert there are no orphan entries either. */
 export function classifiedRuleIds(): readonly string[] {
   return Object.keys(RULE_ANALYSIS);
@@ -133,14 +213,36 @@ export function buildCoverage(): readonly CoverageRow[] {
     .sort((a, b) => a.category.localeCompare(b.category) || a.id.localeCompare(b.id));
 }
 
+/** A rule cell: an `<a name>` anchor (GitHub's documented custom-anchor form) + the verbatim id. */
+function ruleCell(id: string): string {
+  return `<a name="${ruleAnchor(id)}"></a>\`${id}\``;
+}
+
 function table(rows: readonly CoverageRow[]): string {
   const head = '| Rule | Detects | Severity | Method | OWASP |\n|---|---|---|---|---|';
   const body = rows
     .map(
       (r) =>
-        `| \`${r.id}\` | ${r.title} | ${r.severity} | ${ANALYSIS_LABEL[r.analysis]} | ${r.owasp} |`,
+        `| ${ruleCell(r.id)} | ${r.title} | ${r.severity} | ${ANALYSIS_LABEL[r.analysis]} | ${r.owasp} |`,
     )
     .join('\n');
+  return `${head}\n${body}`;
+}
+
+function supplementaryTable(): string {
+  const head = '| ID | Meaning | Severity |\n|---|---|---|';
+  const body = SUPPLEMENTARY_RULES.map(
+    (r) => `| ${ruleCell(r.id)} | ${r.title} | ${r.severity} |`,
+  ).join('\n');
+  return `${head}\n${body}`;
+}
+
+function probeTable(): string {
+  const head = '| Probe | Detects | Severity | Mode |\n|---|---|---|---|';
+  const body = DAST_PROBES.map(
+    (p) =>
+      `| ${ruleCell(p.id)} | ${p.title} | ${p.severity} | ${p.mode === 'active' ? 'Active (opt-in)' : 'Passive'} |`,
+  ).join('\n');
   return `${head}\n${body}`;
 }
 
@@ -165,16 +267,32 @@ export function renderCoverage(rows: readonly CoverageRow[]): string {
 
 Every finding is one of three **methods**, ordered by strength of evidence:
 
-- **Taint (dataflow)** — a proven source→sink path (the path is attached to the finding). Hard evidence.
+- **Taint (dataflow)** — a traced source→sink path (the path is attached to the finding). Hard evidence.
 - **Semantic** — structural AST / SQL-predicate / regex-complexity analysis. Hard evidence.
 - **Heuristic (advisory)** — a low-noise pattern or name match that surfaces a spot to review. It is a
-  prompt, not proof; these are reported at medium confidence and **do not fail CI by default**.
+  prompt, not proof; these are reported at medium or low confidence and **do not fail CI by default**.
 
 Built-in rules: **${rows.length}** total — ${counts.taint} taint, ${counts.semantic} semantic, ${counts.heuristic} heuristic. Dynamic confirmation (below) can upgrade a static finding to "confirmed".
 
 ## Rules
 
 ${table(rows)}
+
+A semantic SQL finding is reported at low confidence (listed, but failing CI only with \`--strict\`) when it
+rests on SQL that may never run as written: it is located in a script outside the migration chain, or — for
+\`rls/security-definer-search-path\` — later code Aegis cannot evaluate (a DO block, a routine body) may pin
+the function's search_path or drop it. The message names that script or code.
+
+### Other finding IDs
+
+Findings that are not produced by a single rule: the SQL↔code correlation, and the scanner reporting a
+file or rule it could not analyze (a coverage gap made visible instead of skipped silently).
+
+${supplementaryTable()}
+
+\`rls/exposed-table-access\` is reported at low confidence, naming the script, when the table is weak only
+because of SQL outside the migration chain (\`archive/\`, \`ROLLBACK_*.sql\`, \`HARD_RESET.sql\`): the exposure
+exists only if someone runs that script by hand.
 
 ## Dynamic confirmation (DAST · \`@aegiskit/dast\`)
 
@@ -184,19 +302,35 @@ SQL injection, open redirect, SSRF (out-of-band canary), missing security header
 rate-limit burst, and — with supplied test identities — auth-required and IDOR. All probes are
 non-destructive by default, off-origin requests are blocked, and a request budget bounds every run.
 
+${probeTable()}
+
 ## What Aegis deliberately does NOT detect
 
-These are out of scope **by design** (fail-secure: Aegis prefers a false negative to a false positive).
-For each, use the noted complement:
+These are out of scope **by design**: Aegis does not guess at what it cannot analyze precisely. Within its
+scope it is built to fail secure: access-relevant SQL the RLS model cannot interpret, and a statement it has
+no model for (unless its kind is on an explicit list treated as harmless), is flagged for review by
+\`aegis diff\` (its known gaps are listed in the [README](../README.md#what-aegis-diff-cannot-see)).
+\`aegis scan\` reports part of the high-severity records through \`rls/unanalyzed-access-sql\`. Only the diff
+reviews:
+
+- definer views, public buckets and default privileges;
+- grants to \`anon\` or \`PUBLIC\` on a single table outside \`public\` (except in the \`auth\` schema or on a
+  table these migrations leave without RLS, which \`rls/anon-table-grant\` reports), and \`USAGE\` on another
+  schema;
+- calls of a routine whose body may change access, and statements the model has no handler for
+  (\`CREATE RULE\`, \`ALTER TABLE … INHERIT\`);
+- routine renames or moves it cannot pin to one definition, and notice-level records.
+
+For each item below, use the noted complement:
 
 - **Cross-file / multi-hop data flows.** Taint analysis is intraprocedural with depth-1 helper resolution;
   a flow that crosses several modules is not tracked. → Pair with a deep SAST (Semgrep, CodeQL) for
   whole-program flows.
 - **Business-logic & workflow flaws** (price tampering, broken state machines, multi-step bypasses). No
   static tool infers intent. → Threat modeling + manual review + targeted DAST.
-- **Authorization correctness in the general case.** Aegis proves request-scoped IDOR (\`authz/idor-tainted-scope\`)
-  and Supabase RLS owner-scoping (\`rls/*\`) precisely, and flags "no visible auth check" as an advisory
-  prompt — but it cannot decide arbitrary authorization logic. → Manual review of access decisions.
+- **Authorization correctness in the general case.** Aegis detects request-scoped IDOR (\`authz/idor-tainted-scope\`)
+  and Supabase RLS owner-scoping gaps (\`rls/*\`) with high precision, and flags "no visible auth check" as an
+  advisory prompt — but it cannot decide arbitrary authorization logic. → Manual review of access decisions.
 - **Runtime-only issues** (misconfigured production headers, live auth bypass) unless you run the DAST
   probes against a deployed instance.
 - **Dependency / supply-chain CVEs and license risk.** → \`npm/pnpm audit\`, OSV, Socket, Dependabot.
