@@ -107,6 +107,130 @@ describe('aegis diff (end-to-end against a real git repo)', () => {
     expect(JSON.stringify(parsed)).not.toContain('dirty');
   });
 
+  const pretty = (base: string, cwd = repo.root): number =>
+    runDiff({ cwd, base, format: 'pretty', trust: [], strict: false });
+
+  it('names the branch this repository has when the base does not exist', () => {
+    repo.write('0001_init.sql', BASE_SQL);
+    repo.commit('init');
+    expect(() => pretty('origin/main')).toThrow(
+      /"origin\/main" a valid ref\?.*This repository has "main": use that, or fetch "origin\/main" first\./,
+    );
+    git(repo.root, 'branch', '-m', 'main', 'master');
+    expect(() => pretty('main')).toThrow(/This repository has "master"/);
+    git(repo.root, 'update-ref', 'refs/remotes/origin/master', 'HEAD');
+    expect(() => pretty('main')).toThrow(/This repository has "origin\/master"/);
+    git(repo.root, 'update-ref', '-d', 'refs/remotes/origin/master');
+    git(repo.root, 'branch', '-m', 'master', 'trunk');
+    expect(() => pretty('main')).toThrow(/"main" a valid ref\? \(fatal: [^)]*\)$/);
+  });
+
+  it('suggests no branch for an unknown head: the base would be compared with itself', () => {
+    repo.write('0001_init.sql', BASE_SQL);
+    repo.commit('init');
+    expect(() =>
+      runDiff({
+        cwd: repo.root,
+        base: 'main',
+        head: 'typo',
+        format: 'pretty',
+        trust: [],
+        strict: false,
+      }),
+    ).toThrow(/"typo" a valid ref\? \(fatal: [^)]*\)$/);
+  });
+
+  it('notes on stderr that a branch behind its base shows the changes merged there in reverse', () => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const notes = (): string => stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
+    repo.write('0001_init.sql', `${BASE_SQL} create policy open on public.docs using (true);`);
+    repo.commit('init');
+    git(repo.root, 'branch', 'feature');
+    repo.write('0002_close.sql', 'drop policy open on public.docs;');
+    repo.commit('close');
+    git(repo.root, 'switch', 'feature');
+    expect(pretty('main')).toBe(EXIT.FINDINGS); // what main closed reads as opened
+    expect(notes()).toMatch(
+      /^aegis: note: your branch does not contain all of main, .* in reverse/,
+    );
+    stderr.mockClear();
+    git(repo.root, 'merge', '--ff-only', 'main');
+    repo.write('0003_open.sql', 'create policy open on public.docs using (true);');
+    repo.commit('open');
+    expect(pretty('main')).toBe(EXIT.FINDINGS);
+    expect(notes()).toBe('');
+
+    // Where the history does not reach back to a common commit, "behind" would only be a guess, and a
+    // reason to dismiss a real widening.
+    const shallow = join(repo.root, '.git', 'shallow-clone'); // out of the work tree
+    git(repo.root, 'clone', '--depth=1', '--branch=feature', `file://${repo.root}`, shallow);
+    git(shallow, 'fetch', '--depth=1', 'origin', 'main:refs/remotes/origin/main');
+    expect(pretty('origin/main', shallow)).toBe(EXIT.FINDINGS);
+    git(repo.root, 'checkout', '--orphan', 'orphan'); // the same files, without the history
+    repo.commit('unrelated');
+    expect(pretty('main')).toBe(EXIT.FINDINGS);
+    expect(notes()).toBe('');
+  });
+
+  it('notes on stderr that a base which contains the head hides what is already committed', () => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const contains =
+      /^aegis: note: main already contains every commit of your branch, so only uncommitted SQL was compared\./;
+    repo.write('0001_init.sql', BASE_SQL);
+    repo.commit('init');
+    repo.write('0002_open.sql', 'create policy open on public.docs using (true);');
+    repo.commit('open, straight on main');
+    expect(pretty('main')).toBe(EXIT.CLEAN);
+    expect(stderr.mock.calls.join('')).toMatch(contains);
+    git(repo.root, 'switch', '-c', 'merged', 'HEAD~1'); // a branch main has moved past
+    expect(
+      runDiff({
+        cwd: repo.root,
+        base: 'main',
+        head: 'main',
+        format: 'pretty',
+        trust: [],
+        strict: false,
+      }),
+    ).toBe(EXIT.CLEAN);
+    expect(stderr.mock.calls.at(-1)?.join('')).toContain('so nothing new was compared');
+    stderr.mockClear();
+    git(repo.root, 'switch', 'main');
+    expect(pretty('HEAD~1')).toBe(EXIT.FINDINGS);
+    expect(stderr.mock.calls).toEqual([]);
+  });
+
+  it('compares each Supabase project of a monorepo with itself, and names it', () => {
+    const write = (path: string, sql: string): void => {
+      mkdirSync(join(repo.root, path, '..'), { recursive: true });
+      writeFileSync(join(repo.root, path), sql);
+    };
+    write('apps/admin/supabase/migrations/0001.sql', BASE_SQL);
+    write('apps/web/supabase/migrations/0001.sql', BASE_SQL);
+    repo.commit('init');
+    write(
+      'apps/admin/supabase/migrations/0002.sql',
+      'alter table public.docs disable row level security;',
+    );
+    expect(pretty('main')).toBe(EXIT.FINDINGS);
+    expect(stdout.join('')).toContain('WIDENING [high]  apps/admin · docs: ');
+  });
+
+  it('names the directory in the markdown when it is not the repository root', () => {
+    const line = (cwd: string): string | undefined => {
+      stdout.length = 0;
+      runDiff({ cwd, base: 'main', format: 'markdown', trust: [], strict: false });
+      return stdout.join('').split('\n')[2];
+    };
+    const app = join(repo.root, ' apps', 'web');
+    mkdirSync(join(app, 'supabase', 'migrations'), { recursive: true });
+    writeFileSync(join(app, 'supabase', 'migrations', '0001.sql'), BASE_SQL);
+    repo.write('0001_init.sql', BASE_SQL);
+    repo.commit('init');
+    expect(line(repo.root)).toBe('### 🛡️ Aegis access delta (`main` → `working tree`)');
+    expect(line(app)).toBe('<!-- aegis-policy-diff:directory=%20apps/web -->');
+  });
+
   it('exits 0 with "no access-relevant change" on a no-op change', () => {
     repo.write('0001_init.sql', BASE_SQL);
     repo.commit('init');

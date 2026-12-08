@@ -15,7 +15,10 @@ import { type DeltaSummary, renderDeltaMarkdown, summarizeDeltas } from '@aegisk
 
 export interface PolicyDiffResult {
   readonly summary: DeltaSummary;
-  /** Markdown rendering (identical to the PR comment `aegis diff --format markdown` posts). */
+  /**
+   * Markdown rendering (identical to the PR comment `aegis diff --format markdown` posts), then a note when
+   * the branch is behind `base`.
+   */
   readonly markdown: string;
 }
 
@@ -40,16 +43,22 @@ export function explainPolicyDiff(
   // symbolic link or inside a submodule, SQL a sparse checkout left out, or a base file the working tree
   // did not read that git does not record as deleted. No `allowEmpty` here: a throw surfaces as an
   // `isError` tool result, never as an empty "no change".
-  const { deltas } = diffAccessAt(cwd, base, undefined, {
+  const {
+    deltas,
+    note: reading,
+    directory,
+  } = diffAccessAt(cwd, base, undefined, {
     trustedFunctions: options.trustedFunctions ?? [],
   });
-  return {
-    summary: summarizeDeltas(deltas),
-    markdown: renderDeltaMarkdown(deltas, {
-      baseRef: base,
-      headRef: 'working tree',
-      ...(options.maxChars !== undefined ? { hardMaxChars: options.maxChars } : {}),
-      overflowHint: `Run \`aegis diff --base ${base} --format json\` for every delta.`,
-    }),
-  };
+  const wanted = reading === undefined ? '' : `\n\nNote: ${reading}`;
+  // A budget that the note would mostly use up goes to the deltas.
+  const note = options.maxChars !== undefined && wanted.length * 2 > options.maxChars ? '' : wanted;
+  const markdown = renderDeltaMarkdown(deltas, {
+    baseRef: base,
+    headRef: 'working tree',
+    ...(directory !== undefined ? { directory } : {}),
+    ...(options.maxChars !== undefined ? { hardMaxChars: options.maxChars - note.length } : {}),
+    overflowHint: `Run \`aegis diff --base ${base} --format json\` for every delta.`,
+  });
+  return { summary: summarizeDeltas(deltas), markdown: `${markdown}${note}` };
 }

@@ -66,6 +66,38 @@ describe('Aegis MCP server', () => {
     ]);
   });
 
+  it('tells the client when to call explain_policy_diff, before the length some clients cut at', async () => {
+    const instructions = (await connect()).getInstructions() ?? '';
+    const start = instructions.slice(0, 512);
+    expect(start).toContain('supabase/migrations');
+    expect(start).toContain('call explain_policy_diff');
+    expect(instructions.length).toBeLessThan(1_024);
+  });
+
+  it('scan_project with no findings points to the diff: an open table can be new and still no finding', async () => {
+    const root = tmpProject();
+    writeFileSync(join(root, 'supabase/migrations/0001.sql'), 'select 1;');
+    const res = await (await connect()).callTool({
+      name: 'scan_project',
+      arguments: { path: root },
+    });
+    expect(firstText(res)).toMatch(
+      /No findings[\s\S]*not what a migration changed.*explain_policy_diff/,
+    );
+  });
+
+  it('scan_project says that RLS was not checked when there is no Supabase SQL', async () => {
+    const root = tmpProject();
+    const scan = async () =>
+      firstText(
+        await (await connect()).callTool({ name: 'scan_project', arguments: { path: root } }),
+      );
+    expect(await scan()).not.toContain('NOT checked');
+    rmSync(join(root, 'supabase'), { recursive: true });
+    writeFileSync(join(root, 'a.ts'), 'export const a = 1;');
+    expect(await scan()).toContain('RLS and grants were NOT checked');
+  });
+
   it('scan_project returns a prioritized summary an agent can act on', async () => {
     const client = await connect();
     const res = await client.callTool({ name: 'scan_project', arguments: { path: tmpProject() } });

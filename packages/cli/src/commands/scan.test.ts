@@ -1,6 +1,6 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fingerprintFinding, type ScanResult } from '@aegiskit/scanner';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EXIT } from '../exit';
@@ -65,6 +65,28 @@ function run(args: ScanArgs): { code: number; out: string } {
     spy.mockRestore();
   }
 }
+
+describe('runScan without Supabase SQL', () => {
+  it('says that RLS was not checked, so that a clean report does not read as a clean database', () => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const noted = (files: Record<string, string>): boolean => {
+      stderr.mockClear();
+      const root = tmpProject({ 'page.tsx': 'export const x = 1;\n' });
+      for (const [path, text] of Object.entries(files)) {
+        mkdirSync(dirname(join(root, path)), { recursive: true });
+        writeFileSync(join(root, path), text);
+      }
+      run(baseArgs(root));
+      return /note: RLS and grants were not checked/.test(stderr.mock.calls.join(''));
+    };
+    try {
+      expect(noted({})).toBe(true);
+      expect(noted({ 'supabase/migrations/0001.sql': 'select 1;\n' })).toBe(false);
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+});
 
 describe('runScan output formats', () => {
   it('prints a human report and exits clean on a project with no findings', () => {

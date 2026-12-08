@@ -1,6 +1,6 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.tomodahinata/aegis",
+  "name": "io.github.tomodahinata/aegis-supabase-rls",
   "title": "Aegis — Supabase RLS & Next.js authz",
   "description": "Check Supabase RLS & Next.js authorization and explain RLS access diffs. Static; no DB credentials.",
   "repository": {

@@ -84,6 +84,7 @@ const step = (name: string): string => {
 };
 
 const INSTALL = 'Install the pinned Aegis CLI';
+const MODE = 'Check the scan input';
 const SCAN = 'Run aegis ci';
 const DIFF = 'RLS access delta (aegis diff)';
 const COMMENT = 'Post or update the sticky PR comment';
@@ -224,7 +225,7 @@ function runStep(script: string, env: Record<string, string>, cwd = tmp): StepRu
 
 describe('action.yml run blocks', () => {
   it('extracts every step this suite drives', () => {
-    for (const name of [INSTALL, SCAN, DIFF, COMMENT, ENFORCE]) {
+    for (const name of [INSTALL, MODE, SCAN, DIFF, COMMENT, ENFORCE]) {
       expect(step(name)).toMatch(/^set -euo pipefail\n/);
     }
   });
@@ -267,27 +268,127 @@ function renderedFor(conclusion: DeltaSummary['conclusion']): string {
   return `${renderDeltaMarkdown(deltas, { baseRef: 'base', headRef: 'working tree', maxChars: 60_000 })}\n`;
 }
 
-function runDiffStep(env: {
-  stdout?: string;
-  stderr?: string;
-  exit?: number;
-  trust?: string;
-  allowEmpty?: string;
-}): StepRun {
+const EVENT_BASE = '0123456789abcdef0123456789abcdef01234567';
+
+function runDiffStep(
+  env: {
+    stdout?: string;
+    stderr?: string;
+    exit?: number;
+    trust?: string;
+    allowEmpty?: string;
+    baseSha?: string;
+    headSha?: string;
+    /** The test merge GitHub built for this run. */
+    sha?: string;
+  },
+  cwd = tmp,
+): StepRun {
   const stdoutFile = join(tmp, 'stub-stdout.md');
   const stderrFile = join(tmp, 'stub-stderr.txt');
   writeFileSync(stdoutFile, env.stdout ?? '');
   writeFileSync(stderrFile, env.stderr ?? '');
-  return runStep(step(DIFF), {
-    AEGIS_MAIN: join(tmp, 'stub-cli.mjs'),
-    BASE_SHA: '0123456789abcdef0123456789abcdef01234567',
-    TRUST: env.trust ?? '',
-    ALLOW_EMPTY: env.allowEmpty ?? 'false',
-    STUB_STDOUT: stdoutFile,
-    STUB_STDERR: stderrFile,
-    STUB_EXIT: String(env.exit ?? 0),
-  });
+  return runStep(
+    step(DIFF),
+    {
+      AEGIS_MAIN: join(tmp, 'stub-cli.mjs'),
+      BASE_SHA: env.baseSha ?? EVENT_BASE,
+      HEAD_SHA: env.headSha ?? 'f'.repeat(40),
+      GITHUB_SHA: env.sha ?? 'e'.repeat(40),
+      TRUST: env.trust ?? '',
+      ALLOW_EMPTY: env.allowEmpty ?? 'false',
+      STUB_STDOUT: stdoutFile,
+      STUB_STDERR: stderrFile,
+      STUB_EXIT: String(env.exit ?? 0),
+    },
+    cwd,
+  );
 }
+
+describe('rls-diff step — the commit a pull request is compared with', () => {
+  /** A pull request opened at `event.base`; main moved on before GitHub built the test merge. */
+  function pullRequest(): { repo: string; git: (...args: string[]) => string; event: string } {
+    const repo = join(tmp, 'repo');
+    mkdirSync(repo);
+    const git = (...args: string[]): string =>
+      execFileSync('git', args, {
+        cwd: repo,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: {
+          PATH: process.env['PATH'] ?? '',
+          HOME: tmp,
+          GIT_AUTHOR_NAME: 't',
+          GIT_AUTHOR_EMAIL: 't@example.invalid',
+          GIT_COMMITTER_NAME: 't',
+          GIT_COMMITTER_EMAIL: 't@example.invalid',
+        },
+      }).trim();
+    const commit = (message: string): void => {
+      git('commit', '--allow-empty', '-m', message);
+    };
+    git('init', '--initial-branch=main');
+    commit('base');
+    const event = git('rev-parse', 'HEAD');
+    git('switch', '-c', 'feature');
+    commit('feature');
+    git('switch', 'main');
+    commit('merged by someone else');
+    return { repo, git, event };
+  }
+  const baseOf = (run: StepRun): string | undefined =>
+    run.cli?.argv[run.cli.argv.indexOf('--base') + 1];
+
+  it('is the first parent of the test merge, not the older base of the event', () => {
+    const { repo, git, event } = pullRequest();
+    git('switch', '--detach', 'main');
+    git('merge', '--no-ff', '-m', 'test merge', 'feature');
+    const run = runDiffStep(
+      { baseSha: event, headSha: git('rev-parse', 'feature'), sha: git('rev-parse', 'HEAD') },
+      repo,
+    );
+    expect(run.code).toBe(0);
+    expect(baseOf(run)).toBe(git('rev-parse', 'main'));
+    expect(baseOf(run)).not.toBe(event);
+  });
+
+  it('is the base of the event when the workflow checked out the PR head, itself a merge or not', () => {
+    const { repo, git, event } = pullRequest();
+    git('switch', 'feature');
+    expect(baseOf(runDiffStep({ baseSha: event, headSha: git('rev-parse', 'HEAD') }, repo))).toBe(
+      event,
+    );
+    git('merge', '--no-ff', '-m', 'update from main', 'main');
+    expect(baseOf(runDiffStep({ baseSha: event, headSha: git('rev-parse', 'HEAD') }, repo))).toBe(
+      event,
+    );
+  });
+
+  it('is never a commit of the pull request: a merge on its branch can have an older head as second parent', () => {
+    const { repo, git, event } = pullRequest();
+    git('switch', '-c', 'y', 'feature');
+    git('commit', '--allow-empty', '-m', 'y');
+    git('switch', '-c', 'x', 'feature');
+    git('commit', '--allow-empty', '-m', 'x');
+    const x = git('rev-parse', 'x');
+    git('switch', 'y');
+    git('merge', '--no-ff', '-m', 'git pull', 'x');
+    expect(git('rev-parse', 'HEAD^2')).toBe(x);
+    // The run of x, late, after the workflow checked out the branch by name.
+    expect(baseOf(runDiffStep({ baseSha: event, headSha: x }, repo))).toBe(event);
+  });
+
+  it('is the base of the event when the parents were not fetched (fetch-depth: 1)', () => {
+    const { repo, git, event } = pullRequest();
+    git('switch', '--detach', 'main');
+    git('merge', '--no-ff', '-m', 'test merge', 'feature');
+    git('branch', 'merge');
+    const headSha = git('rev-parse', 'feature');
+    const sha = git('rev-parse', 'merge');
+    git('clone', '--depth=1', '--branch=merge', `file://${repo}`, join(tmp, 'shallow'));
+    expect(baseOf(runDiffStep({ baseSha: event, headSha, sha }, join(tmp, 'shallow')))).toBe(event);
+  });
+});
 
 const summaryText = (): string => readFileSync(join(tmp, 'step-summary.md'), 'utf8');
 
@@ -374,6 +475,10 @@ describe('rls-diff step — a comparison allow-empty accepted is never reported 
       const run = runDiffStep({ stdout: renderedFor(verdict), stderr, allowEmpty: 'true' });
       expect([verdict, run.code, run.outputs['conclusion']]).toEqual([verdict, 0, 'unknown']);
       expect(run.outputs['empty-accepted']).toBe('true');
+      // Only a leg with no SQL at all may go without a comment.
+      expect(run.outputs['nothing-compared']).toBe(
+        stderr === NOTHING_COMPARED ? 'true' : undefined,
+      );
       // The CLI's own words reach the job log.
       expect(run.stdout).toContain(stderr.trim());
       // The comment (and the policy-diff-file) carries the caveat and no longer claims the old verdict;
@@ -618,7 +723,8 @@ describe('comment step — posts one sticky comment and only ever updates its ow
 
   /**
    * A fake `gh` first on PATH: logs each call's argv as one line; `api user` prints $STUB_USER, and any
-   * other `--jq` call prints $STUB_TSV — the `[id, login]` rows of the marker comments the jq selects.
+   * other `--jq` call prints $STUB_TSV — the `[id, login, directory]` rows of the marker comments the jq
+   * selects — or fails.
    */
   const runComment = (
     env: {
@@ -628,6 +734,9 @@ describe('comment step — posts one sticky comment and only ever updates its ow
       user?: string;
       headRepo?: string;
       body?: string;
+      conclusion?: string;
+      nothingCompared?: boolean;
+      listFails?: boolean;
     } = {},
   ): StepRun & { gh: string[]; body: string } => {
     const bin = join(tmp, 'bin');
@@ -640,7 +749,7 @@ describe('comment step — posts one sticky comment and only ever updates its ow
         '#!/bin/sh',
         `printf '%s\\n' "$*" >> "${ghLog}"`,
         'if [ "$1 $2" = "api user" ]; then printf \'%s\\n\' "$STUB_USER"; exit 0; fi',
-        'for a in "$@"; do if [ "$a" = --jq ]; then printf \'%s\' "$STUB_TSV"; exit 0; fi; done',
+        'for a in "$@"; do if [ "$a" = --jq ]; then printf \'%s\' "$STUB_TSV"; exit "$STUB_LIST"; fi; done',
         'exit 0',
         '',
       ].join('\n'),
@@ -655,6 +764,9 @@ describe('comment step — posts one sticky comment and only ever updates its ow
       GITHUB_RUN_ID: '42',
       GH_TOKEN: 'token-for-gh-only',
       BODY: bodyFile,
+      CONCLUSION: env.conclusion ?? 'action-required',
+      NOTHING_COMPARED: env.nothingCompared === true ? 'true' : '',
+      STUB_LIST: env.listFails === true ? '1' : '0',
       PR_NUMBER: '7',
       HEAD_REPO: env.headRepo ?? 'o/r',
       COMMENT_AUTHOR: env.author ?? '',
@@ -715,6 +827,46 @@ describe('comment step — posts one sticky comment and only ever updates its ow
     expect(run.code).toBe(0);
     expect(run.stdout).toMatch(/^::warning::Could not determine the comment author/m);
     expect(writes(run.gh)).toEqual(['api --method POST repos/o/r/issues/7/comments']);
+  });
+
+  it('does not open a conversation to say that nothing changed, but brings an earlier comment up to date', () => {
+    const quiet = runComment({ author: 'me', tsv: '11\tattacker\n', conclusion: 'no-change' });
+    expect([quiet.code, writes(quiet.gh)]).toEqual([0, []]);
+    expect(quiet.stdout).toMatch(/^::notice::No access change found/m);
+    const update = runComment({ author: 'me', tsv: '22\tme\n', conclusion: 'no-change' });
+    expect(writes(update.gh)).toEqual(['api --method PATCH repos/o/r/issues/comments/22']);
+    for (const conclusion of ['unknown', 'neutral', 'attention', 'action-required']) {
+      expect([conclusion, writes(runComment({ author: 'me', conclusion }).gh)]).toEqual([
+        conclusion,
+        ['api --method POST repos/o/r/issues/7/comments'],
+      ]);
+    }
+  });
+
+  it('posts when it cannot tell whether an old red comment is there', () => {
+    for (const env of [{ author: 'me', listFails: true }, { tsv: '11\tsome-app[bot]\n' }]) {
+      const run = runComment({ ...env, conclusion: 'no-change' });
+      expect(writes(run.gh)).toEqual(['api --method POST repos/o/r/issues/7/comments']);
+    }
+  });
+
+  it('opens no comment for a directory without Supabase SQL, and updates one that is there', () => {
+    const env = { author: 'me', conclusion: 'unknown', nothingCompared: true };
+    expect(writes(runComment(env).gh)).toEqual([]);
+    expect(writes(runComment({ ...env, tsv: '22\tme\n' }).gh)).toEqual([
+      'api --method PATCH repos/o/r/issues/comments/22',
+    ]);
+  });
+
+  it('keeps one comment per directory', () => {
+    const body = (directory?: string): string =>
+      renderDeltaMarkdown([], directory === undefined ? {} : { directory });
+    const tsv = '11\tme\tapps/admin\n22\tme\t\n33\tme\tapps/my%20web\n';
+    const patched = (directory?: string): string[] =>
+      writes(runComment({ author: 'me', tsv, body: body(directory) }).gh);
+    expect(patched()).toEqual(['api --method PATCH repos/o/r/issues/comments/22']);
+    expect(patched('apps/my web')).toEqual(['api --method PATCH repos/o/r/issues/comments/33']);
+    expect(patched('apps/new')).toEqual(['api --method POST repos/o/r/issues/7/comments']);
   });
 
   it('cuts a body over the comment limit at a line, keeps the marker first, and links the job summary', () => {
@@ -853,15 +1005,50 @@ describe('enforce step — the gate mirrors the CLI exit contract', () => {
   });
 });
 
+// ── The scan input ──────────────────────────────────────────────────────────────────────────────────
+
+describe('scan input — never leaves a job that checks nothing', () => {
+  it.each([
+    ['true', 'false', 'push', 0],
+    ['true', 'true', 'pull_request', 0],
+    ['false', 'true', 'pull_request', 0],
+    ['false', 'false', 'pull_request', 2],
+    ['false', 'true', 'push', 2],
+    ['false', 'true', 'merge_group', 2],
+    ['false', 'true', 'pull_request_target', 2],
+    ['no', 'true', 'pull_request', 2],
+    ['False', 'true', 'pull_request', 2],
+    ['', 'true', 'pull_request', 2],
+    ['false\n::warning::x', 'true', 'pull_request', 2],
+  ])('scan=%j, policy-diff=%s on %s exits %i', (scan, policyDiff, event, code) => {
+    const run = runStep(step(MODE), { SCAN: scan, POLICY_DIFF: policyDiff, EVENT: event });
+    expect(run.code).toBe(code);
+    expect(runnerCommands(run.stdout)).toEqual(code === 0 ? [] : ['error']);
+  });
+});
+
+describe('action.yml metadata', () => {
+  it('fits the description the Marketplace shows', () => {
+    const description = /^description: '(.*)'$/m.exec(ACTION)?.[1] ?? '';
+    expect(description).not.toBe('');
+    expect(description.length).toBeLessThan(125);
+  });
+});
+
 // ── Scan step: the sarif-file output ───────────────────────────────────────────────────────────────
 
 describe('scan step — sarif-file names only a file this run wrote', () => {
-  const runScan = (exit: number, writeSarif: boolean, sarifFile = 'aegis.sarif'): StepRun =>
+  const runScan = (
+    exit: number,
+    writeSarif: boolean,
+    sarifFile = 'aegis.sarif',
+    baseline = '',
+  ): StepRun =>
     runStep(step(SCAN), {
       AEGIS_MAIN: join(tmp, 'stub-cli.mjs'),
       SEVERITY: 'HIGH',
       STRICT: 'false',
-      BASELINE: '',
+      BASELINE: baseline,
       ALLOW_EMPTY: 'false',
       ANNOTATIONS: 'true',
       SARIF_FILE: sarifFile,
@@ -885,6 +1072,15 @@ describe('scan step — sarif-file names only a file this run wrote', () => {
       expect(run.code).toBe(exit);
       expect(run.outputs['sarif-file']).toBe(join(tmp, 'aegis.sarif'));
     }
+  });
+
+  it('says how to accept existing findings only when findings failed it, and no baseline is in use', () => {
+    const notice = /^::notice::.*--update-baseline/m;
+    expect([0, 1, 2, 3].filter((exit) => notice.test(runScan(exit, true).stdout))).toEqual([1]);
+    // With a baseline, what fails is new: the advice would hide it.
+    expect(runScan(1, true, 'aegis.sarif', 'base.json').stdout).not.toMatch(notice);
+    writeFileSync(join(tmp, 'aegis-baseline.json'), '{}');
+    expect(runScan(1, true).stdout).not.toMatch(notice);
   });
 
   it('leaves sarif-file unset on a usage/internal error that wrote no SARIF', () => {

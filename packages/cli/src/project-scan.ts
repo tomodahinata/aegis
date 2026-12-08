@@ -36,6 +36,11 @@ export interface ProjectScanOptions {
    */
   readonly onUnreadableDirectory?: UnreadableDirectoryHandler;
   /**
+   * Called when there is no Supabase SQL under `cwd`, so that no finding is not read as "RLS is fine"
+   * (default: a note on stderr). A schema managed in the Supabase dashboard is in no file.
+   */
+  readonly onNoSupabaseSql?: () => void;
+  /**
    * Directories every analyzed file must resolve into — the MCP server's allowed roots. Confining only
    * the directory a scan starts from is not enough: the walk yields a linked FILE as a file, and reading
    * it follows the link. With this set, a file that resolves outside every root, or to anything but a
@@ -110,6 +115,12 @@ function assertRegularSql(sqlFiles: readonly string[]): void {
   );
 }
 
+const noteNoSupabaseSql = (): void => {
+  process.stderr.write(
+    'aegis: note: RLS and grants were not checked: no supabase/{migrations,schemas}/*.sql here. If you manage the schema in the Supabase dashboard, `supabase db pull` writes it to a migration.\n',
+  );
+};
+
 function combine(ts: ScanResult, sql: ScanResult, extra: readonly Finding[]): ScanResult {
   const findings = [...ts.findings, ...sql.findings, ...extra].sort(
     (a, b) =>
@@ -173,6 +184,7 @@ export function scanProject(cwd: string, options: ProjectScanOptions = {}): Scan
   });
 
   if (sqlFiles.length === 0) {
+    (options.onNoSupabaseSql ?? noteNoSupabaseSql)();
     return tsResult;
   }
   // Chain placement is judged from the repository root, as `aegis diff` judges it: a checkout below an

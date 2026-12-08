@@ -1,11 +1,18 @@
-name: 'Aegis Security Scan'
-description: 'Supabase RLS & Next.js authorization checks in CI: SARIF, annotations, and an optional RLS access-delta PR comment. Static; no DB credentials.'
+name: 'Aegis: Supabase RLS access diff'
+description: 'See who can newly read or write what on each pull request: Supabase RLS policies and grants. No DB credentials.'
 author: 'tomodahinata'
 branding:
   icon: 'shield'
   color: 'blue'
 
 inputs:
+  scan:
+    description: >-
+      Scan the whole working-directory (RLS, grants and Next.js code) with `aegis ci`, which also fails on
+      findings that were there before. `false` leaves the access delta alone; it needs `policy-diff: true`
+      and a `pull_request` event, since the job would otherwise check nothing.
+    required: false
+    default: 'true'
   severity:
     description: 'Severity threshold that fails the run (BLOCKER|HIGH|MEDIUM|LOW|INFO).'
     required: false
@@ -38,15 +45,17 @@ inputs:
       Supabase SQL); with `policy-diff: true`, also accept a diff with no Supabase SQL on either side, or a
       head with none that git does not record as deleted. Such a diff does not fail the job, even with
       `strict: true`, but it is never reported as clean: `policy-diff-conclusion` is `unknown`, with a
-      warning and a note in the comment.
+      warning. A directory with no Supabase SQL on either side gets no new comment.
     required: false
     default: 'false'
   policy-diff:
     description: >-
       On pull_request events, run `aegis diff` between the PR base and head and post the access
       delta ("who can newly read/write what") as a sticky PR comment. Runs entirely in YOUR CI with
-      YOUR token — Aegis hosts nothing and is never in the merge path. Requires a checkout with
-      `fetch-depth: 0` (the base commit must be present) and `permissions: pull-requests: write`.
+      YOUR token — Aegis hosts nothing and is never in the merge path. A change with no access delta gets
+      no comment of its own. Requires a checkout with `fetch-depth: 2` (the pull request's merge commit
+      and the base it was merged with; `fetch-depth: 0` if you check out another ref) and
+      `permissions: pull-requests: write`.
     required: false
     default: 'false'
   policy-diff-trust:
@@ -67,7 +76,7 @@ inputs:
     required: false
     default: ''
   cli-version:
-    description: 'Exact @aegiskit/cli version to run; this Action ref needs 0.4.0 or later (older CLIs reject flags it passes). Empty = the version released with this Action ref (pin the Action to a tag or SHA).'
+    description: 'Exact @aegiskit/cli version to run; this Action ref needs 0.4.0 or later (older CLIs reject flags it passes; 0.4.0 itself misses some widenings, see the README). Empty = the version released with this Action ref (pin the Action to a tag or SHA).'
     required: false
     default: ''
   cli-path:
@@ -179,8 +188,37 @@ runs:
         fi
         { echo "main=$main"; echo "version=$version"; } >> "$GITHUB_OUTPUT"
 
+    # `scan: false` must leave the diff to run, and a typo in it must not switch the scan off.
+    - name: Check the scan input
+      id: mode
+      shell: bash
+      env:
+        SCAN: ${{ inputs.scan }}
+        POLICY_DIFF: ${{ inputs.policy-diff }}
+        EVENT: ${{ github.event_name }}
+      run: |
+        set -euo pipefail
+        case "$SCAN" in
+          true) ;;
+          false)
+            if [ "$POLICY_DIFF" != 'true' ]; then
+              echo "::error::scan: false needs policy-diff: true; this job would check nothing."
+              exit 2
+            fi
+            if [ "$EVENT" != 'pull_request' ]; then
+              echo "::error::scan: false leaves only the access delta, which runs on pull_request events (this one is $EVENT), so this job would check nothing. Limit the job to pull_request events with an 'if:'; a job skipped that way satisfies a required check."
+              exit 2
+            fi
+            ;;
+          *)
+            echo "::error::scan must be true or false (got $(printf '%q' "$SCAN"))."
+            exit 2
+            ;;
+        esac
+
     - name: Run aegis ci
       id: scan
+      if: ${{ inputs.scan == 'true' }}
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
@@ -216,18 +254,23 @@ runs:
         if [ -f "$SARIF_FILE" ]; then
           echo "sarif-file=$(node -p 'require("node:path").resolve(process.argv[1])' "$SARIF_FILE")" >> "$GITHUB_OUTPUT"
         fi
+        # Not with a baseline in use: what fails then is new, and adding it would hide it.
+        if [ "$code" -eq 1 ] && [ -z "$BASELINE" ] && [ ! -e aegis-baseline.json ]; then
+          echo "::notice::Without a baseline, this scan also fails on findings that were there before this change. To fail only on new ones, run 'npx @aegiskit/cli scan --update-baseline' on your default branch, review aegis-baseline.json and commit it."
+        fi
         exit "$code"
 
     # Runs even when the scan failed (!cancelled), so reviewers still get the access delta. Exit 1 from
     # `aegis diff` is a verdict, not a failure: the comment is posted first and the gate step decides.
     - name: RLS access delta (aegis diff)
       id: rls-diff
-      if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.policy-diff == 'true' && github.event_name == 'pull_request' }}
+      if: ${{ !cancelled() && steps.mode.outcome == 'success' && inputs.policy-diff == 'true' && github.event_name == 'pull_request' }}
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
         AEGIS_MAIN: ${{ steps.install.outputs.main }}
         BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         TRUST: ${{ inputs.policy-diff-trust }}
         ALLOW_EMPTY: ${{ inputs.allow-empty }}
       run: |
@@ -253,11 +296,23 @@ runs:
         # the same switch that lets the scan accept an empty directory.
         empty_flags=()
         if [ "$ALLOW_EMPTY" = 'true' ]; then empty_flags+=(--allow-empty); fi
+        # What to compare with. By default actions/checkout checks out GITHUB_SHA, the pull request's test
+        # merge: its second parent is the PR head, its first the base commit GitHub merged it with.
+        # `base.sha` in the event can be older than that: a policy main has tightened since then, and this
+        # PR opens again, would read as no change, and what others merged since as this PR's. With any other
+        # checkout it is all there is. A merge commit on the PR branch itself can have the PR head of an
+        # older run as its second parent, and then its first one is the PR's own work: hence both tests.
+        git_ro=(git --no-replace-objects -c safe.bareRepository=explicit -c core.fsmonitor=false)
+        commit() { "${git_ro[@]}" rev-parse -q --verify "$1^{commit}" 2> /dev/null || true; }
+        base=$BASE_SHA
+        if [ "$(commit HEAD)" = "$GITHUB_SHA" ] && [ "$(commit HEAD^2)" = "$HEAD_SHA" ]; then
+          base=$("${git_ro[@]}" rev-parse --verify 'HEAD^1^{commit}')
+        fi
         out=$(mktemp "$RUNNER_TEMP/aegis-diff.XXXXXX")
         err=$(mktemp "$RUNNER_TEMP/aegis-diff-err.XXXXXX")
         set +e
         env -u GH_TOKEN -u GITHUB_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
-          node "$AEGIS_MAIN" diff --base "$BASE_SHA" ${trust_flags[@]+"${trust_flags[@]}"} \
+          node "$AEGIS_MAIN" diff --base "$base" ${trust_flags[@]+"${trust_flags[@]}"} \
           ${empty_flags[@]+"${empty_flags[@]}"} --format markdown --max-chars 60000 > "$out" 2> "$err"
         diff_exit=$?
         set -e
@@ -273,7 +328,7 @@ runs:
           echo "::$fence::"
         fi
         if [ "$diff_exit" -ge 2 ]; then
-          echo "::error::aegis diff failed (exit $diff_exit). Is the base commit fetched (actions/checkout with fetch-depth: 0), and is supabase/ fully checked out (no sparse checkout, no submodule)?"
+          echo "::error::aegis diff failed (exit $diff_exit). Is the base commit fetched (actions/checkout with fetch-depth: 2, or 0 when it checks out another ref), and is supabase/ fully checked out (no sparse checkout, no submodule)?"
           exit "$diff_exit"
         fi
         # Exit 1 is authoritative for action-required. Otherwise read the four-valued verdict from the
@@ -295,6 +350,9 @@ runs:
         # warning this Action does not recognise gets no excuse. Widening verdicts are never lowered.
         warnings=$(awk '/^aegis: warning:/ { n++; if (index($0, "(--allow-empty)") == 0) other = 1 }
           END { print (n == 0 ? "none" : other ? "other" : "allow-empty") }' "$err")
+        # A leg without Supabase SQL on either side (one directory of a matrix) is not worth a comment.
+        nothing_compared=$(awk '/^aegis: warning:/ { n++ } /^aegis: warning: no Supabase SQL under / { e++ }
+          END { print (n > 0 && n == e ? "true" : "false") }' "$err")
         empty_accepted=false
         if [ "$warnings" != 'none' ]; then
           case "$conclusion" in
@@ -319,6 +377,7 @@ runs:
           echo "conclusion=$conclusion"
           echo "body=$out"
           if [ "$empty_accepted" = 'true' ]; then echo 'empty-accepted=true'; fi
+          if [ "$empty_accepted" = 'true' ] && [ "$nothing_compared" = 'true' ]; then echo 'nothing-compared=true'; fi
         } >> "$GITHUB_OUTPUT"
         cat "$out" >> "$GITHUB_STEP_SUMMARY"
 
@@ -330,6 +389,8 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.github-token }}
         BODY: ${{ steps.rls-diff.outputs.body }}
+        CONCLUSION: ${{ steps.rls-diff.outputs.conclusion }}
+        NOTHING_COMPARED: ${{ steps.rls-diff.outputs.nothing-compared }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         COMMENT_AUTHOR: ${{ inputs.comment-author }}
@@ -373,11 +434,29 @@ runs:
           echo "::warning::Could not determine the comment author; set the comment-author input to avoid duplicate comments."
         fi
         # Only update a marker comment written by OUR author: anyone can post a comment starting with the
-        # marker, and patching theirs would fail (403) or hijack the sticky comment. --paginate so long
-        # threads (> 100 comments) still find it; awk (not `head`) so gh is never SIGPIPE'd.
+        # marker, and patching theirs would fail (403) or hijack the sticky comment. One comment per
+        # directory: a job for apps/web must not overwrite the delta of apps/admin, so line 3 (the
+        # directory marker, absent at the repository root) has to agree. --paginate so long threads
+        # (> 100 comments) still find it; awk (not `head`) so gh is never SIGPIPE'd.
+        directory=$(sed -n '3s/^<!-- aegis-policy-diff:directory=\([^ ]*\) -->$/\1/p' "$BODY")
+        listed=true
         existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" \
-          --jq '.[] | select(.body | startswith("<!-- aegis-policy-diff -->")) | [.id, .user.login] | @tsv' \
-          | awk -F '\t' -v a="$author" '$2 == a && !f { print $1; f = 1 }') || existing=''
+          --jq '.[] | select(.body | startswith("<!-- aegis-policy-diff -->")) | [.id, .user.login, (.body | split("\n")[2] // "" | capture("^<!-- aegis-policy-diff:directory=(?<d>[^ ]*) -->").d // "")] | @tsv' \
+          | awk -F '\t' -v a="$author" -v d="$directory" '$2 == a && $3 == d && !f { print $1; f = 1 }') \
+          || { existing=''; listed=false; }
+        # No access change is no news: a first comment for it on every pull request would only teach people
+        # to skip the ones that matter. One already there is brought up to date; when we cannot tell whether
+        # there is one, post, because it may be red.
+        if [ -z "$existing" ] && [ "$listed" = 'true' ] && [ -n "$author" ]; then
+          if [ "$CONCLUSION" = 'no-change' ]; then
+            echo "::notice::No access change found in the Supabase SQL, so no PR comment; see the job summary."
+            exit 0
+          fi
+          if [ "$NOTHING_COMPARED" = 'true' ]; then
+            echo "::notice::No Supabase SQL in this directory, so nothing was compared and there is no PR comment."
+            exit 0
+          fi
+        fi
         if [ -n "$existing" ]; then
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$existing" -F "body=@$BODY" > /dev/null \
             || echo "::warning::Could not update the PR comment (does the job have pull-requests: write?)."
@@ -399,7 +478,7 @@ runs:
         set -euo pipefail
         case "$CONCLUSION" in
           action-required)
-            echo "::error::High-severity RLS access widening; see the PR comment or the job summary."
+            echo "::error::High-severity RLS access widening; see the PR comment or the job summary. What to do: https://github.com/tomodahinata/aegis/blob/main/docs/pr-comment.md"
             exit 1
             ;;
           attention | unknown)

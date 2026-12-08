@@ -14,10 +14,14 @@ tools:
   capped at 20,000 characters. Anything the engine cannot interpret is reported as requires review;
   SQL it cannot read at all (none on either side, behind a symbolic link or inside a submodule, left out
   by a sparse checkout, or a base file the working tree did not read that git does not record as deleted)
-  is an error, never an empty delta. Use 0.2.0 or later: in 0.1.0 this tool reported some real access
-  widenings as no change (listed under 0.2.0 in the
-  [`@aegiskit/policy-diff` changelog](../policy-diff/CHANGELOG.md)). Widenings it is still known to miss are
+  is an error, never an empty delta. Use 0.3.0 or later: earlier versions reported some real access
+  widenings as no change (see [Accuracy](../../README.md#accuracy)). Widenings it is still known to miss are
   in [What `aegis diff` cannot see](../../README.md#what-aegis-diff-cannot-see).
+
+The server's instructions tell the agent to call `explain_policy_diff` after it adds or edits Supabase SQL, and
+to report every widening instead of deciding that it is intended. The result ends with a note when your branch
+is behind `base` (what others merged there since shows up in reverse), and when `base` already contains your
+branch (a migration that is committed is then on both sides).
 
 An agent can scan, apply a fix, and re-check the access delta without leaving the editor. Evidence for
 secret-bearing findings is redacted before it reaches the model. Requires Node.js 22 or later.
@@ -45,7 +49,7 @@ codex mcp add aegis -- npx -y @aegiskit/mcp --allow-root /absolute/path/to/your/
 
 ### Cursor
 
-`.cursor/mcp.json` in the project (or `~/.cursor/mcp.json`):
+`.cursor/mcp.json` in the project:
 
 ```json
 {
@@ -78,7 +82,7 @@ issues, web pages), so the server confines every path:
 
 All three tools are annotated `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`,
 `openWorldHint: false`. The git commands `explain_policy_diff` runs in the target directory are
-`rev-parse`, `ls-tree`, `cat-file`, `ls-files`, and `diff-index --cached`. They run without the
+`rev-parse`, `for-each-ref`, `merge-base`, `ls-tree`, `cat-file`, `ls-files`, and `diff-index --cached`. They run without the
 `core.fsmonitor` and clean-filter commands a repository's config can name. In a partial clone, git may
 still fetch a missing object with the repository's own remote and SSH settings, so do not allow a
 directory whose `.git/config` you do not trust. The base side reads

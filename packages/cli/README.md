@@ -22,7 +22,7 @@ aegis diff --base origin/main                # RLS access delta: base ref vs the
 aegis diff --base origin/main --format markdown   # the PR-comment body the GitHub Action posts
 aegis ci --sarif-out aegis.sarif --annotations    # CI: SARIF + GitHub annotations + exit code
 aegis fix                                    # preview safe auto-fixes and a plan for the rest
-aegis init                                   # scaffold a secure() middleware (idempotent)
+aegis init                                   # scaffold a secure() middleware in a Next.js app (idempotent)
 aegis doctor --url http://localhost:3000     # are the security headers actually emitted?
 aegis probe http://localhost:3000 --dry-run  # plan safe runtime checks against your own app
 aegis report --framework soc2                # SOC 2 / ISO 27001 reference mapping (not an attestation)
@@ -80,6 +80,35 @@ the clone lacks, with the repository's own remote settings; if it cannot, the di
 Plain files in a pull request that imitate a bare repository are refused with exit `2`; that check needs
 git 2.38 or later.
 
+When the base ref does not exist, the error names a branch that does. When your branch does not contain all of
+the base, a note on stderr says so: what others merged there since shows up in reverse. Another note says when
+the base already contains your branch: a migration that is committed there is on both sides, so pass the commit
+before it, such as `--base HEAD~1`.
+
+In a monorepo, each directory with its own `supabase/` is compared with itself and named in its rows. A
+widening that only shows when the folders are replayed as one database, in path order, is reported too, without
+a directory ([what that misses](../../README.md#what-aegis-diff-cannot-see)). Aegis cannot know which folders
+share a database, so two things are listed as new access though they may not be: a project you moved, in a
+repository with several, and a policy that one folder replaces for another.
+
+### Tell your coding agent
+
+Paste this into `AGENTS.md` (or `CLAUDE.md`), so that the agent checks the migrations it writes:
+
+```md
+## Supabase migrations
+
+After you add or edit SQL under `supabase/migrations/` or `supabase/schemas/`, and before you finish the
+task, run:
+
+    npx -y @aegiskit/cli@latest diff --base origin/main
+
+It prints who can newly read or write what, compared with that branch. Uncommitted files count; no database
+connection is needed. Show the user every widening and every "requires review" row, and ask before you keep
+access they did not request. Do not edit the SQL only to silence the check. No change reported does not mean
+the migration is safe.
+```
+
 The read-side helpers are exported for custom gates:
 
 ```ts
@@ -94,7 +123,7 @@ import { runDiff, sourcesAtRef, sourcesInWorktree } from '@aegiskit/cli';
 | --- | --- |
 | `0` | Clean run: no high-confidence finding at or above `--severity` (any confidence with `--strict`); `diff` concluded `no-change`, `neutral`, or `attention` (without `--strict`); `--help`, `--version`, `init`, `report`, `fix` preview; `--allow-empty` on an empty directory |
 | `1` | `scan`, `ci`, or `probe` found a finding at that threshold; `diff` is `action-required`, or `attention` with `--strict`; `doctor` found a BLOCKER, a missing live CSP/HSTS header, or a failed fetch |
-| `2` | Usage error: no or unknown command, unknown flag or invalid value, a second path, a path that does not exist, a file instead of a directory, no scannable files (without `--allow-empty`), a target or Supabase SQL directory that cannot be read, a Supabase SQL file that links to a FIFO, device or directory, a missing or malformed baseline, `diff` without `--base` or with an unknown git ref, `diff` with no Supabase SQL on either side (without `--allow-empty`), with Supabase SQL behind a symbolic link or inside a git submodule, with Supabase SQL a sparse checkout (skip-worktree) left out of the working tree, or with a head that did not read base SQL git does not record as deleted (an empty head is accepted with `--allow-empty`) |
+| `2` | Usage error: no or unknown command, unknown flag or invalid value, a second path, a path that does not exist, a file instead of a directory, no scannable files (without `--allow-empty`), a target or Supabase SQL directory that cannot be read, a Supabase SQL file that links to a FIFO, device or directory, a missing or malformed baseline, `init` in a directory without a Next.js app or with its middleware where Next.js does not read it, `diff` without `--base` or with an unknown git ref, `diff` with no Supabase SQL on either side (without `--allow-empty`), with Supabase SQL behind a symbolic link or inside a git submodule, with Supabase SQL a sparse checkout (skip-worktree) left out of the working tree, or with a head that did not read base SQL git does not record as deleted (an empty head is accepted with `--allow-empty`) |
 | `3` | Unexpected internal error |
 
 ## Keeping noise low

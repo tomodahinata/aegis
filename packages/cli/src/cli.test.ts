@@ -199,10 +199,36 @@ describe('aegis CLI — target validation (fail closed, not "no findings")', () 
     expect(err).toContain('warning: no scannable files');
   });
 
-  it('init works on an existing empty directory', async () => {
-    const { code, out } = await cli('init', tmp(), '--dry-run');
-    expect(code).toBe(EXIT.CLEAN);
-    expect(out).toContain('would create');
+  it('init puts the middleware where Next.js reads it, and refuses a directory without a Next.js app', async () => {
+    const planned = async (files: Record<string, string>): Promise<string> => {
+      const { out } = await cli('init', tmp(files), '--dry-run');
+      return /would create (\S+):/.exec(out)?.[1] ?? out;
+    };
+    const next = { 'package.json': '{"dependencies":{"next":"16.0.0"}}' };
+    expect(await planned({ 'next.config.ts': '' })).toBe('middleware.ts');
+    expect(await planned({ ...next, 'app/x': '', 'src/lib/x': '' })).toBe('middleware.ts');
+    expect(await planned({ ...next, 'src/app/x': '' })).toBe(join('src', 'middleware.ts'));
+    expect(await planned({ ...next, 'src/pages/x': '' })).toBe(join('src', 'middleware.ts'));
+    // Next.js uses the directory at the root when both exist.
+    expect(await planned({ ...next, 'app/x': '', 'src/app/x': '' })).toBe('middleware.ts');
+    for (const manifest of [
+      '{}',
+      '{"resolutions":{"next":"16.0.0"}}',
+      '{"scripts":{"next":"x"}}',
+    ]) {
+      const { code, err } = await cli('init', tmp({ 'package.json': manifest }));
+      expect([manifest, code]).toEqual([manifest, EXIT.USAGE]);
+      expect(err).toContain('no Next.js app here');
+    }
+  });
+
+  it('init says that Next.js does not read the middleware an earlier version put in src/', async () => {
+    const managed = '/* aegis:managed */';
+    const files = { 'next.config.ts': '', 'app/x': '', 'src/middleware.ts': managed };
+    const { code, err } = await cli('init', tmp(files));
+    expect(code).toBe(EXIT.USAGE);
+    expect(err).toContain(`Next.js does not read ${join('src', 'middleware.ts')}`);
+    expect((await cli('init', tmp({ ...files, 'middleware.ts': managed }))).code).toBe(EXIT.CLEAN);
   });
 });
 
@@ -222,7 +248,8 @@ describe('aegis CLI — runs commands with the documented exit codes', () => {
   });
 
   it('warns about flags the chosen command ignores (still runs)', async () => {
-    const { code, err } = await cli('init', tmp(), '--dry-run', '--severity', 'LOW');
+    const root = tmp({ 'next.config.mjs': '' });
+    const { code, err } = await cli('init', root, '--dry-run', '--severity', 'LOW');
     expect(code).toBe(EXIT.CLEAN);
     expect(err).toContain('--severity is ignored by "init"');
   });

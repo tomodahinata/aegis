@@ -28,7 +28,7 @@ same headline and high-severity rows.
 
 ## Reproduce it locally
 
-Needs Node >= 22, git, and `@aegiskit/cli` 0.4.0 or later.
+Needs Node >= 22, git, and `@aegiskit/cli` 0.5.0 or later.
 
 ```bash
 AEGIS_REPO=/path/to/your/clone/of/aegis
@@ -56,7 +56,7 @@ pull request.
    `.github/workflows/aegis.yml`. Push to `main`.
 2. Push a branch with the migration from `head/` and open a pull request.
 3. The Action posts the comment and fails the job (`policy-diff-conclusion` is `action-required`). On
-   GitHub the `###` heading names the base commit SHA instead of `main`; the rest matches
+   GitHub the `###` heading names the base commit instead of `main`; the rest matches
    `expected-comment.md`.
 
 ## When the engine changes
