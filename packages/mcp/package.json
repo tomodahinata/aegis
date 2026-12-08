@@ -2,7 +2,7 @@
   "name": "@aegiskit/mcp",
   "version": "0.2.0",
   "description": "MCP server for coding agents: Supabase RLS & Next.js authorization checks and RLS access-diff explanations. Static, no DB credentials.",
-  "mcpName": "io.github.tomodahinata/aegis",
+  "mcpName": "io.github.tomodahinata/aegis-supabase-rls",
   "license": "MIT",
   "type": "module",
   "bin": {

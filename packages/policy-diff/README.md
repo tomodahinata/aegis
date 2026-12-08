@@ -38,7 +38,9 @@ summarizeDeltas(deltas).conclusion; // 'no-change' | 'neutral' | 'attention' | '
   `uninterpreted` (`statementKind`). Later versions may add types, so treat an unknown one as needing review.
 - **`renderDeltaMarkdown`:** line 1 is always `<!-- aegis-policy-diff -->` (exported as
   `COMMENT_MARKER`, for finding a sticky comment) and line 2 is
-  `<!-- aegis-policy-diff:conclusion=<conclusion> -->`. Over a `maxChars` budget it drops, in order,
+  `<!-- aegis-policy-diff:conclusion=<conclusion> -->`. With `directory`, line 3 is
+  `<!-- aegis-policy-diff:directory=<directory> -->`, so a host can keep one comment per directory. Names
+  written by the pull request are escaped: they cannot add a link, an image or a mention. Over a `maxChars` budget it drops, in order,
   the predicate details, then narrowing and neutral rows, then notice-level rows, and says how many it
   left out. It never drops a high-severity row, the headline, or the scope footer, so the output can
   exceed `maxChars`. For a limit that must hold, set `hardMaxChars`: when the high-severity rows do not
@@ -88,7 +90,7 @@ summarizeDeltas(deltas).conclusion; // 'no-change' | 'neutral' | 'attention' | '
     access and is no longer in the migrations is a notice.
 - **GRANT × policy composition:** a grant to `anon` or `authenticated` on a table whose policy returns
   every row to that role is a high-severity widening, e.g. `anon can now SELECT every row of public.notes
-  (GRANT added; policy "enable read access for all users" returns all rows)`.
+  (GRANT added; policy "Enable read access for all users" returns all rows)`.
 - **`UPDATE` policies** are judged in two halves: the rows a caller can target (`USING`) and the values
   they can write (`WITH CHECK`). When the halves move differently, the summary names both, and the JSON
   transition carries the `before` / `after` of the half that decided the verdict. PostgreSQL combines each
@@ -128,14 +130,18 @@ summarizeDeltas(deltas).conclusion; // 'no-change' | 'neutral' | 'attention' | '
   - A new migration file that sorts before one already applied: files are replayed in name order.
   - A table renamed to the name of a dropped one, when the same change makes a new table under its old name.
   - A policy for `anon` that calls a trusted function which lets `anon` in.
+  - A new column or new rows in a table that is already open.
+  - One database split over several `supabase/` folders: a change in one folder to something that a folder
+    later in path order creates (a dropped RESTRICTIVE policy, a replaced helper function, `GRANT USAGE ON
+    SCHEMA`).
   - `GRANT … ON PARAMETER`, and grants on foreign servers, foreign data wrappers and large objects.
-- **Soundness oracle.** [`bench/oracle`](./bench/oracle) applies a fixed corpus of 337 migration pairs to
+- **Soundness oracle.** [`bench/oracle`](./bench/oracle) applies a fixed corpus of 344 migration pairs to
   a real PostgreSQL engine (PGlite) in two Supabase grant postures and fails if any measured widening is
-  reported as `no-change` or `neutral` (currently zero). 22 of the 254 widening cases are reported only at
+  reported as `no-change` or `neutral` (currently zero). 22 of the 259 widening cases are reported only at
   notice severity (`attention`); that list is pinned, so a new one fails the test. The corpus holds known
   patterns; it does not cover patterns outside it. Version 0.1.0 (used by `@aegiskit/cli` 0.3.0 and
-  earlier, the Action, and `@aegiskit/mcp` 0.1.0) reported 198 of the 254 as `no-change` or `neutral`; the
-  patterns are listed under 0.2.0 in the [changelog](./CHANGELOG.md).
+  earlier, the Action, and `@aegiskit/mcp` 0.1.0) reported 198 of the 254 the corpus then
+  held as `no-change` or `neutral`; the patterns are listed under 0.2.0 in the [changelog](./CHANGELOG.md).
 
 ## Honest scope
 

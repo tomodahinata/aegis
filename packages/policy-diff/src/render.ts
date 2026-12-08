@@ -17,9 +17,19 @@ export const COMMENT_MARKER = '<!-- aegis-policy-diff -->';
 const conclusionMarker = (conclusion: DeltaSummary['conclusion']): string =>
   `<!-- aegis-policy-diff:conclusion=${conclusion} -->`;
 
+/** Where a reader finds what a verdict means and what to do about it. Its file is `docs/pr-comment.md`. */
+export const HELP_URL = 'https://github.com/tomodahinata/aegis/blob/main/docs/pr-comment.md';
+
 export interface RenderOptions {
+  /** Shown in the heading; a full commit id is cut to 7 characters. */
   readonly baseRef?: string;
   readonly headRef?: string;
+  /**
+   * The compared directory, relative to the repository root; leave it out for the root itself. Shown in the
+   * heading, and written on line 3 as `<!-- aegis-policy-diff:directory=… -->`, so that a host with one run
+   * per directory keeps one comment for each.
+   */
+  readonly directory?: string;
   /**
    * Soft length budget (e.g. GitHub's 65,536-char comment limit). Over budget, the renderer sheds the
    * least decision-relevant content first: the predicate details, then narrowing/neutral rows, then
@@ -71,20 +81,27 @@ const SCOPE_FOOTER =
  */
 const oneLine = (s: string): string => s.replace(/\r\n|[\r\n\u2028\u2029]/g, ' ');
 
+/** Breaks up what GitHub turns into a link, a mention or math; it shows as nothing. */
+const ZWSP = '\u200b';
+
 /**
  * Neutralize a value placed as PLAIN TEXT in a markdown table cell. The PR comment is the surface a
  * reviewer trusts to make the merge call, and the interpolated table/role/policy names are authored by
- * the PR under review — so escape the markdown-active characters a formatter won't: any line ending
- * (row break), `|` (cell break), backtick (would open a code span and swallow later cells), and `<` (raw
- * HTML). Backslashes are doubled FIRST, so an authored `\` cannot pair with one of these escapes and
- * turn `\|` back into an escaped backslash followed by a live pipe.
+ * the PR under review — so what they write must show as the text it is:
+ * - no line ending (row break), `|` (cell break) or backtick (a code span that swallows later cells);
+ * - no raw HTML or entity, emphasis or strikethrough, and no link or image;
+ * - none of what GitHub makes out of plain text, for which markdown has no escape, hence the zero-width
+ *   space: URLs, e-mail addresses, `@mentions` (which notify people), issue references, and math, which
+ *   GitHub renders even from `\$` and which can draw colored text.
+ * `_` is left alone: inside a word (`user_id`) it is text, and escaping it would litter the raw markdown.
  */
 const escapeCell = (s: string): string =>
   oneLine(s)
-    .replace(/\\/g, '\\\\')
-    .replace(/\|/g, '\\|')
-    .replace(/`/g, '\\`')
-    .replace(/</g, '&lt;');
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/[\\|`[\]*~]/g, '\\$&')
+    .replace(/\$/g, `${ZWSP}$$${ZWSP}`)
+    .replace(/@|:(?=\/\/)|www(?=\.)|(?:#|(?<![a-z\d])gh-)(?=\d)/gi, `$&${ZWSP}`);
 
 /**
  * Render a value INSIDE a backtick code span safely: strip backticks so attacker-authored SQL cannot
@@ -102,7 +119,7 @@ const code = (s: string): string => `\`${oneLine(s.replace(/`/g, "'"))}\``;
  */
 const codeCell = (s: string): string =>
   code(s)
-    .replace(/\\(?=\|)/g, '\\\u200b')
+    .replace(/\\(?=\|)/g, `\\${ZWSP}`)
     .replace(/\|/g, '\\|');
 
 /** Shed order under a length budget: higher tiers go first; tier 0 (high severity) never goes. */
@@ -110,9 +127,10 @@ const dropTier = (d: AccessDelta): number =>
   d.severity === 'high' ? 0 : d.kind === 'widening' || d.kind === 'requires-review' ? 1 : 2;
 
 const tableRow = (d: AccessDelta): string => {
+  const project = d.project === undefined ? '' : `${codeCell(d.project)} `;
   const table = qualifiedTable(d.schema, d.table);
   const icon = d.severity === 'high' ? '🔴' : KIND_ICON[d.kind];
-  return `| ${icon} | ${codeCell(table)} | ${escapeCell(d.summary)} | ${KIND_BADGE[d.kind]} |`;
+  return `| ${icon} | ${project}${codeCell(table)} | ${escapeCell(d.summary)} | ${KIND_BADGE[d.kind]} |`;
 };
 
 /** Before/after predicates for the policy deltas, collapsed — evidence without noise. */
@@ -138,8 +156,9 @@ function predicateDetails(sorted: readonly AccessDelta[]): string[] {
       p === undefined
         ? '—'
         : `USING (${p.usingExpr ?? '—'})${p.checkExpr !== undefined ? ` WITH CHECK (${p.checkExpr})` : ''}`;
+    const project = d.project === undefined ? '' : `${code(d.project)} · `;
     lines.push(
-      `- ${code(d.table)} · ${code(name)}`,
+      `- ${project}${code(d.table)} · ${code(name)}`,
       `  - before: ${code(show(before))}`,
       `  - after: ${code(show(after))}`,
     );
@@ -147,6 +166,11 @@ function predicateDetails(sorted: readonly AccessDelta[]): string[] {
   lines.push('', '</details>', '');
   return lines;
 }
+
+/** Only for a verdict that asks for something. Part of the head, so a length budget never sheds it. */
+const NEXT_STEP =
+  'If nobody asked for this access, fix the migration before you merge. ' +
+  `If it is intended, or you are not sure, see [what to do with each verdict](${HELP_URL}).`;
 
 const TABLE_HEADER = ['| | Table | Change | Verdict |', '|---|---|---|---|'] as const;
 
@@ -199,6 +223,16 @@ function hardCut(
   return kept === '' ? tail(0).slice(0, Math.max(0, limit)) : `${kept}\n\n${tail(shown)}`;
 }
 
+/** A full commit id (SHA-1 or SHA-256) as git abbreviates it; any other ref as it is. */
+const shortRef = (ref: string): string =>
+  /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(ref) ? ref.slice(0, 7) : ref;
+
+/** `directory` as one ASCII word that cannot end the HTML comment it stands in. */
+const directoryMarker = (directory: string): string => {
+  const word = directory.replace(/[^\w./-]/g, (c) => `%${c.charCodeAt(0).toString(16)}`);
+  return `<!-- aegis-policy-diff:directory=${word} -->`;
+};
+
 export function renderDeltaMarkdown(
   deltas: readonly AccessDelta[],
   options: RenderOptions = {},
@@ -206,12 +240,14 @@ export function renderDeltaMarkdown(
   const summary = summarizeDeltas(deltas);
   const refs =
     options.baseRef && options.headRef
-      ? ` (${code(options.baseRef)} → ${code(options.headRef)})`
+      ? ` (${code(shortRef(options.baseRef))} → ${code(shortRef(options.headRef))})`
       : '';
+  const { directory } = options;
   const head: string[] = [
     COMMENT_MARKER,
     conclusionMarker(summary.conclusion),
-    `### 🛡️ Aegis access delta${refs}`,
+    ...(directory === undefined ? [] : [directoryMarker(directory)]),
+    `### 🛡️ Aegis access delta${directory === undefined ? '' : ` in ${code(directory)}`}${refs}`,
     '',
   ];
 
@@ -238,7 +274,13 @@ export function renderDeltaMarkdown(
   if (summary.narrowing > 0) {
     headline.push(`${summary.narrowing} narrowing`);
   }
+  if (headline.length === 0) {
+    headline.push(`${summary.neutral} neutral`);
+  }
   head.push(`${headline.join(', ')}.`, '');
+  if (summary.conclusion === 'action-required' || summary.conclusion === 'attention') {
+    head.push(NEXT_STEP, '');
+  }
 
   // High first, then review, then the rest — reviewers read top-down. Stable sort keeps the engine's
   // deterministic order within a tier.

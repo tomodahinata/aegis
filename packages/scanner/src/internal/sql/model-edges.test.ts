@@ -473,8 +473,8 @@ describe('real-corpus policy-statement shapes (valid PostgreSQL is modeled, inva
       alter table public.shares disable row level security;
     `);
     expect(m.policies.map((p) => p.name)).toEqual([
-      "users can view shares they're involved in",
-      'users can create shares',
+      "Users can view shares they're involved in",
+      'Users can create shares',
     ]);
     expect(m.tables.get('shares')?.rlsEnabled).toBe(false);
     expect(kinds(m)).toEqual([]);

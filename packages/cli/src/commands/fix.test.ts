@@ -1,4 +1,12 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { scan } from '@aegiskit/scanner';
@@ -109,6 +117,15 @@ describe('runFix --write', () => {
     const { out } = run({ ...baseArgs(root), write: true });
     expect(out).toContain('Nothing to remediate');
     expect(readFileSync(join(root, 'route.ts'), 'utf8')).toBe(after);
+  });
+
+  it('writes no middleware at a monorepo root, where Next.js would not read it', () => {
+    const root = tmpProject({ 'package.json': '{"private":true}' });
+    mkdirSync(join(root, 'apps', 'web'), { recursive: true });
+    writeFileSync(join(root, 'apps', 'web', 'next.config.ts'), 'export default {};\n');
+    const { out } = run({ ...baseArgs(root), write: true });
+    expect(out).toContain('next.config.ts');
+    expect(existsSync(join(root, 'middleware.ts'))).toBe(false);
   });
 
   it('scaffolds a secure() middleware for the missing-headers finding', () => {

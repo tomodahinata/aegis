@@ -27,10 +27,23 @@ import { VERSION } from './version';
 export const SERVER_INFO = { name: 'aegis', title: 'Aegis', version: VERSION } as const;
 
 /**
+ * What a client tells its model about this server before any tool is called. Without it, agents that had
+ * just written a migration called `scan_project`, which can report nothing for a change that opens a table.
+ * Clients cut long instructions, so the trigger comes first.
+ */
+export const SERVER_INSTRUCTIONS =
+  'Aegis shows who can newly read or write what after a Supabase SQL change (RLS policies, RLS state, ' +
+  'grants). After you add or edit SQL under supabase/migrations or supabase/schemas, and before you finish ' +
+  'the task, call explain_policy_diff with base set to the branch the change will merge into. Report every ' +
+  'WIDENING and REQUIRES REVIEW row to the user; do not decide on your own that new access is intended. ' +
+  'scan_project lists known gaps in the whole project and can report nothing for a change that opens a ' +
+  'table. Static and read-only: no database connection. No finding is not a guarantee of safety.';
+
+/**
  * Every tool only reads (files, git objects, and the git index — the core.fsmonitor and clean-filter
  * commands a repository config can name never run), is deterministic for a given tree, and touches nothing
  * outside the allowed roots and their repository — advertised so clients can auto-approve. One exception,
- * stated in the tool description: in a partial clone, git may fetch a missing SQL blob through the
+ * stated in the README: in a partial clone, git may fetch a missing SQL blob through the
  * repository's own remote settings, which can themselves name a command.
  */
 const READ_ONLY = {
@@ -77,11 +90,14 @@ function toolFailure(tool: string, cwd: string, error: unknown): ReturnType<type
 /** What the scan did not analyze, in band — so a short or clean summary never reads as full coverage. */
 function coverageNote(summary: ScanSummary): string {
   const skipped = summary.unreadableDirectories;
+  const noSql = summary.noSupabaseSql
+    ? '\nRLS and grants were NOT checked: no supabase/{migrations,schemas}/*.sql under this path.'
+    : '';
   if (skipped.length === 0) {
-    return '';
+    return noSql;
   }
   const one = skipped.length === 1;
-  return `\n${skipped.length} director${one ? 'y' : 'ies'} could not be read and ${one ? 'was' : 'were'} NOT analyzed: ${skipped.join(', ')}.`;
+  return `${noSql}\n${skipped.length} director${one ? 'y' : 'ies'} could not be read and ${one ? 'was' : 'were'} NOT analyzed: ${skipped.join(', ')}.`;
 }
 
 function formatSummary(summary: ScanSummary): string {
@@ -90,7 +106,7 @@ function formatSummary(summary: ScanSummary): string {
     `Aegis scanned ${summary.scannedFiles} files — ${summary.total} finding${summary.total === 1 ? '' : 's'} ` +
     `(BLOCKER ${counts.BLOCKER}, HIGH ${counts.HIGH}, MEDIUM ${counts.MEDIUM}, LOW ${counts.LOW}, INFO ${counts.INFO}).`;
   if (summary.total === 0) {
-    return `${header}\nNo findings. (Absence of Aegis-detectable gaps — not a guarantee that the app is secure.)${coverageNote(summary)}`;
+    return `${header}\nNo findings. (Absence of Aegis-detectable gaps — not a guarantee that the app is secure.)${coverageNote(summary)}\nThis lists known gaps, not what a migration changed. After a Supabase SQL change, call explain_policy_diff.`;
   }
   const rows = summary.findings.map(
     (f, i) =>
@@ -154,7 +170,7 @@ export function createAegisMcpServer(options: AegisMcpServerOptions = {}): McpSe
     return problem === undefined ? confined : ({ ok: false, error: problem } as const);
   };
 
-  const server = new McpServer(SERVER_INFO);
+  const server = new McpServer(SERVER_INFO, { instructions: SERVER_INSTRUCTIONS });
 
   server.registerTool(
     'scan_project',
@@ -241,15 +257,19 @@ export function createAegisMcpServer(options: AegisMcpServerOptions = {}): McpSe
     {
       title: 'Explain the RLS access delta of the current change',
       description:
-        'Compute the reproducible semantic access diff of Supabase RLS (policies, RLS state, table ' +
-        'grants) between a git base ref and the working tree: who can newly read or write what. ' +
-        'Verdicts are fail-closed (anything unverifiable is REQUIRES REVIEW, never silence) — cite ' +
-        'this instead of guessing what a migration does. It reasons about the SHAPE of repo-managed ' +
-        'SQL only and never claims a migration is "safe". Read-only: reads git objects and the index, ' +
-        'and never runs the core.fsmonitor or clean-filter commands a repository config can name. In a ' +
-        "partial clone, git may fetch a missing object with the repository's own remote settings.",
+        'Show who can newly read or write what after a Supabase migration or schema change: compares ' +
+        'RLS policies, RLS state and table grants between a git base ref and the working tree, including ' +
+        'files not committed yet. Call it after you add or edit SQL under supabase/migrations or ' +
+        'supabase/schemas, before you finish the task. Rows are WIDENING, REQUIRES REVIEW (Aegis cannot ' +
+        'interpret the change), narrowing or neutral. It reads the SQL in the repository only, and a result with no ' +
+        'change does not mean the migration is safe. Read-only.',
       inputSchema: {
-        base: z.string().describe('Git ref to compare FROM (e.g. "origin/main", "main", a SHA).'),
+        base: z
+          .string()
+          .describe(
+            'Branch the change will merge into, e.g. "origin/main" or "main". Do not pass HEAD, or ' +
+              'the branch you are on, if the migration is already committed there: it would be on both sides.',
+          ),
         path: z
           .string()
           .optional()

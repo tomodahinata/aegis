@@ -10,7 +10,7 @@
  */
 
 import { OWNERSHIP_COLUMN_PATTERN, OWNERSHIP_COLUMNS } from '../ownership-columns';
-import { CatalogState } from './catalog';
+import { CatalogState, pgIdent } from './catalog';
 import { inlineDoBlock } from './do-block';
 import {
   type GrantTarget,
@@ -109,7 +109,7 @@ export type PolicyCommand = 'all' | 'select' | 'insert' | 'update' | 'delete';
 export type PolicySchema = 'public' | 'storage';
 
 export interface PolicyInfo {
-  /** Policy name (normalized: quotes stripped, lowercased) — the identity PostgreSQL keys DROP/ALTER by. */
+  /** Policy name as PostgreSQL stores it (see `pgIdent`) — the identity DROP and ALTER go by. */
   readonly name: string;
   /** Schema of the policy's table (see {@link PolicySchema}). */
   readonly schema: PolicySchema;
@@ -462,7 +462,7 @@ function firstOwnershipColumn(text: string): string | undefined {
 
 /** A policy under construction: `tableHasOwnershipColumn` is set in the finalization pass below. */
 interface MutablePolicy {
-  /** Policy name (normalized), unique per table — the identity key for DROP/ALTER. */
+  /** Policy name as PostgreSQL stores it (see `pgIdent`), unique per table. */
   name: string;
   schema: PolicySchema;
   table: string;
@@ -480,20 +480,16 @@ interface MutablePolicy {
   loc: SqlLocation;
 }
 
-/** Normalize a policy name for keying (strip quotes, lowercase) — PG names are unique per table. */
-function normalizeName(raw: string): string {
-  return raw.replace(/"/g, '').toLowerCase();
-}
-
 /**
- * Identity key for a policy: its schema, table, and (normalized) name.
+ * Identity key for a policy: its schema, table, and name as PostgreSQL stores it (`pgIdent`, applied once
+ * to the statement's text: a stored name may itself hold quotes).
  * NUL (`\x00`) is the delimiter because it can never appear in a SQL
  * identifier, so the parts can be joined without collision or escaping.
  * The schema is part of the key so a policy on `storage.objects` can never
  * collide with one on a user table that happens to be named `objects`.
  */
-function policyKey(schema: string, table: string, name: string): string {
-  return `${schema}\x00${table}\x00${normalizeName(name)}`;
+function policyKey(schema: string, table: string, storedName: string): string {
+  return `${schema}\x00${table}\x00${storedName}`;
 }
 
 /** Is `schema` one the model captures policies for? Narrows to the {@link PolicySchema} union. */
@@ -3183,7 +3179,7 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
           record('policy-statement', 'high', { table: displayName(schema, table) });
           continue;
         }
-        const policyName = normalizeName(createPolicy[1]);
+        const policyName = pgIdent(createPolicy[1]);
         const key = policyKey(schema, table, policyName);
         // Out of chain, only a NEW permissive policy is an addition. A RESTRICTIVE one narrows, and a
         // same-name CREATE is rejected by PostgreSQL (42710) — unless the file dropped the chain's policy
@@ -3242,7 +3238,7 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
       if (dropPolicy?.[1] && dropPolicy[2]) {
         const { schema, name: table } = parseQualified(dropPolicy[2]);
         if (isPolicySchema(schema)) {
-          const key = policyKey(schema, table, dropPolicy[1]);
+          const key = policyKey(schema, table, pgIdent(dropPolicy[1]));
           if (!addOnly || policies.get(key)?.loc.file === addOnly.file) {
             if (!addOnly) {
               settleCascade(policies.get(key));
@@ -3263,17 +3259,18 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
       if (renamePolicy?.[1] && renamePolicy[2] && renamePolicy[3]) {
         const { schema, name: table } = parseQualified(renamePolicy[2]);
         if (isPolicySchema(schema)) {
-          const existing = policies.get(policyKey(schema, table, renamePolicy[1]));
+          const key = policyKey(schema, table, pgIdent(renamePolicy[1]));
+          const existing = policies.get(key);
           if (!existing) {
             record('alter-policy-unknown-target', 'notice', { table });
           } else if (addOnly && existing.loc.file !== addOnly.file) {
             // Out of chain, the chain's policy is left alone: once re-keyed and re-located into this
             // file, the file's own DROP POLICY by the new name would erase it. Its old name is free in
             // the run world, though, so a same-name CREATE there would be a second policy.
-            vacatedByFile.add(`${addOnly.file}\0${policyKey(schema, table, renamePolicy[1])}`);
+            vacatedByFile.add(`${addOnly.file}\0${key}`);
           } else {
-            policies.delete(policyKey(schema, table, renamePolicy[1]));
-            existing.name = normalizeName(renamePolicy[3]);
+            policies.delete(key);
+            existing.name = pgIdent(renamePolicy[3]);
             existing.loc = loc;
             policies.set(policyKey(schema, table, existing.name), existing);
           }
@@ -3289,7 +3286,7 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
           record('policy-on-unmodeled-schema', 'notice', { table });
           continue;
         }
-        const existing = policies.get(policyKey(schema, table, alterPolicy[1]));
+        const existing = policies.get(policyKey(schema, table, pgIdent(alterPolicy[1])));
         const tail = parseAlterPolicyTail(stripped.slice(alterPolicy[0].length));
         if (!tail) {
           record('policy-statement', 'high', { table: displayName(schema, table) });

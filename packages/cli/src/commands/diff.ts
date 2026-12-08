@@ -2,9 +2,9 @@
  * `aegis diff` — the semantic access diff between two migration states ("did this change widen who
  * can read or write what?"). Reads the authoritative Supabase SQL at a base git ref (and a head ref,
  * or the working tree) WITHOUT checking anything out, builds the two RLS models, and reports the
- * access delta. Read-only by design: the only git operations are `rev-parse`, `ls-tree`, `cat-file`,
- * `ls-files`, and the plumbing `diff-index --cached`/`diff-tree` (which never write the index, and never
- * read a working-tree file's content).
+ * access delta. Read-only by design: the only git operations are `rev-parse`, `for-each-ref`, `merge-base`,
+ * `ls-tree`, `cat-file`, `ls-files`, and the plumbing `diff-index --cached`/`diff-tree` (which never write
+ * the index, and never read a working-tree file's content).
  *
  * Architecture note (Action-first): this command IS the gate — it runs in the repo owner's own CI
  * with their compute and their token. Any hosted bot built on top posts the same rendering as an
@@ -14,17 +14,13 @@
 import { execFileSync } from 'node:child_process';
 import { lstatSync, readFileSync, type Stats } from 'node:fs';
 import { join, relative } from 'node:path';
-import {
-  type AccessDelta,
-  diffAccess,
-  renderDeltaMarkdown,
-  summarizeDeltas,
-} from '@aegiskit/policy-diff';
-import { buildRlsModel, type SqlSource } from '@aegiskit/scanner';
+import { type AccessDelta, renderDeltaMarkdown, summarizeDeltas } from '@aegiskit/policy-diff';
+import type { SqlSource } from '@aegiskit/scanner';
 import { canonicalPath, isAuthoritativeSqlPath, isSupabaseSqlLinkPath } from '../discover';
 import { displayText } from '../display';
 import { UsageError } from '../errors';
 import { EXIT } from '../exit';
+import { diffProjects } from '../project-diff';
 
 export type DiffFormat = 'pretty' | 'markdown' | 'json';
 
@@ -131,6 +127,102 @@ function gitErrorLine(error: unknown): string {
   }
   const message = error instanceof Error ? error.message : String(error);
   return displayText(message.split('\n')[0] ?? message);
+}
+
+/** The branches a change is usually compared with, the likeliest first. */
+const USUAL_BASES = [
+  'refs/remotes/origin/main',
+  'refs/remotes/origin/master',
+  'refs/heads/main',
+  'refs/heads/master',
+  'refs/remotes/origin/HEAD',
+] as const;
+
+/** Fail with a usage error unless `ref` names a commit here. */
+function resolveRef(cwd: string, ref: string): void {
+  // Defense-in-depth: reject a ref that could be read as a git OPTION before it reaches any git
+  // argument position (it is interpolated into `rev-parse` and `ls-tree`). `rev-parse --verify` rejects
+  // these too, and `ls-tree` gets `--end-of-options`, but asserting it here means a future refactor that
+  // reorders the git calls cannot silently reopen argument injection. (`rev-parse` itself takes no
+  // `--end-of-options` before git 2.43.)
+  if (ref.startsWith('-')) {
+    throw new UsageError(`invalid git ref "${displayText(ref)}" — a ref must not start with "-"`);
+  }
+  git(cwd, ['rev-parse', '--verify', `${ref}^{commit}`], ref);
+}
+
+/**
+ * {@link resolveRef} for the base. `origin/main` is what the docs show, and a repository on `master`, or
+ * without a remote, does not have it: the error names the branch it does have. Not for a head, where that
+ * advice would compare a branch with itself.
+ */
+function resolveBase(cwd: string, base: string): void {
+  try {
+    resolveRef(cwd, base);
+  } catch (error) {
+    const existing = usualBaseOf(cwd);
+    if (existing === undefined || !(error instanceof UsageError)) {
+      throw error;
+    }
+    throw new UsageError(
+      `${error.message}. This repository has "${existing}": use that, or fetch "${displayText(base)}" first.`,
+    );
+  }
+}
+
+function usualBaseOf(cwd: string): string | undefined {
+  let present: Set<string>;
+  try {
+    present = new Set(
+      git(cwd, ['for-each-ref', '--format=%(refname)', ...USUAL_BASES]).split('\n'),
+    );
+  } catch {
+    return undefined; // not a repository, which the first error already says
+  }
+  return USUAL_BASES.find((name) => present.has(name))?.replace(/^refs\/(?:heads|remotes)\//, '');
+}
+
+/** Is `commit` in the history of `of`? In a shallow clone, only `true` is certain. Both must resolve. */
+function isAncestor(cwd: string, commit: string, of: string): boolean {
+  try {
+    git(cwd, ['merge-base', '--is-ancestor', commit, of]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Does `head` lack commits that `base` has? False when the history here cannot tell. */
+function isBehind(cwd: string, base: string, head: string): boolean {
+  if (isAncestor(cwd, base, head)) {
+    return false;
+  }
+  try {
+    git(cwd, ['merge-base', base, head]); // fails without a common commit
+    return git(cwd, ['rev-parse', '--is-shallow-repository']).trim() === 'false';
+  } catch {
+    return false;
+  }
+}
+
+/** What the two commits say about how to read the deltas between them, if anything. */
+function noteOn(
+  cwd: string,
+  base: string,
+  head: string | undefined,
+  changed: boolean,
+): string | undefined {
+  const shownBase = displayText(base);
+  const shownHead = head === undefined ? 'your branch' : displayText(head);
+  if (changed && isBehind(cwd, base, head ?? 'HEAD')) {
+    return `${shownHead} does not contain all of ${shownBase}, so changes merged there since show up here in reverse. Merge or rebase first to see only your own.`;
+  }
+  if (isAncestor(cwd, head ?? 'HEAD', base)) {
+    const compared =
+      head === undefined ? 'only uncommitted SQL was compared' : 'nothing new was compared';
+    return `${shownBase} already contains every commit of ${shownHead}, so ${compared}. To check a migration that is already committed, use the commit before it as the base, such as HEAD~1.`;
+  }
+  return undefined;
 }
 
 /** One NUL-terminated git listing record: space-separated header fields, a TAB, then the path. */
@@ -285,16 +377,8 @@ function readBlobs(
 
 /** The authoritative Supabase SQL sources at `ref`, read from git's objects (no checkout, no clone). */
 export function sourcesAtRef(cwd: string, ref: string): SqlSource[] {
-  // Defense-in-depth: reject a ref that could be read as a git OPTION before it reaches any git
-  // argument position (it is interpolated into `rev-parse` and `ls-tree`). `rev-parse --verify` below
-  // rejects these too, and `ls-tree` gets `--end-of-options`, but asserting it here means a future
-  // refactor that reorders the git calls cannot silently reopen argument injection. (`rev-parse`
-  // itself takes no `--end-of-options` before git 2.43.)
-  if (ref.startsWith('-')) {
-    throw new UsageError(`invalid git ref "${displayText(ref)}" — a ref must not start with "-"`);
-  }
   // Resolve first so a typo'd ref fails with a usage error, not a confusing ls-tree message.
-  git(cwd, ['rev-parse', '--verify', `${ref}^{commit}`], ref);
+  resolveRef(cwd, ref);
   // Without `--full-tree`, ls-tree run from `cwd` lists only cwd's subtree — the scoping that keeps a
   // monorepo diff of one app away from sibling apps' migrations (mirroring `ls-files` in the worktree).
   // `--full-name` prints those entries repo-root-relative: what the migration chain is placed by. No
@@ -582,6 +666,14 @@ export interface AccessDiff {
    * with `allowEmpty`; otherwise a usage error). Empty in every other result.
    */
   readonly unaccounted: readonly string[];
+  /**
+   * How to read the result, when the commits make it misleading: the head lacks commits of the base (what
+   * others closed there since reads as a widening here), or the base already contains the head (a widening
+   * that is already committed is on both sides, and reads as no change).
+   */
+  readonly note?: string;
+  /** The compared directory, relative to the repository root (`apps/web`); unset at the root itself. */
+  readonly directory?: string;
 }
 
 export interface AccessDiffOptions {
@@ -611,6 +703,7 @@ export function diffAccessAt(
   head: string | undefined,
   options: AccessDiffOptions,
 ): AccessDiff {
+  resolveBase(cwd, base);
   const baseSources = sourcesAtRef(cwd, base);
   const headSources = head === undefined ? sourcesInWorktree(cwd) : sourcesAtRef(cwd, head);
   const headLabel = head ?? 'the working tree';
@@ -627,10 +720,19 @@ export function diffAccessAt(
       `${headLabel} did not read Supabase SQL that ${base} has under ${cwd}, and git does not record it as deleted: ${listed(unaccounted)} — the diff would report a removal nobody made, and miss any widening in that SQL. Is it a sparse checkout, or --cwd spelled differently from the directory on disk? Check the files out, or compare committed refs with --head <ref>${emptyHead ? '; pass --allow-empty to accept an empty head anyway' : ''}.`,
     );
   }
-  const deltas = diffAccess(buildRlsModel(baseSources), buildRlsModel(headSources), {
+  const deltas = diffProjects(baseSources, headSources, {
     trustedFunctions: options.trustedFunctions,
   });
-  return { deltas, empty, unaccounted };
+  const note = noteOn(cwd, base, head, deltas.length > 0);
+  // Only the line ending git adds is cut: a directory name may start or end with a blank.
+  const directory = git(cwd, ['rev-parse', '--show-prefix']).replace(/\/?\r?\n$/, '');
+  return {
+    deltas,
+    empty,
+    unaccounted,
+    ...(note !== undefined ? { note } : {}),
+    ...(directory !== '' ? { directory } : {}),
+  };
 }
 
 function renderPretty(deltas: readonly AccessDelta[], base: string, head: string): string {
@@ -648,8 +750,9 @@ function renderPretty(deltas: readonly AccessDelta[], base: string, head: string
     for (const d of deltas) {
       // Table, policy and role names are quoted SQL identifiers the PR wrote; they may hold line breaks.
       const table = displayText(d.schema === 'public' ? d.table : `${d.schema}.${d.table}`);
+      const project = d.project === undefined ? '' : `${displayText(d.project)} · `;
       const sev = d.severity === 'high' ? ' [high]' : '';
-      lines.push(`  ${badge[d.kind]}${sev}  ${table}: ${displayText(d.summary)}`);
+      lines.push(`  ${badge[d.kind]}${sev}  ${project}${table}: ${displayText(d.summary)}`);
     }
     lines.push(
       '',
@@ -665,10 +768,15 @@ function renderPretty(deltas: readonly AccessDelta[], base: string, head: string
 }
 
 export function runDiff(args: DiffArgs): number {
-  const { deltas, empty, unaccounted } = diffAccessAt(args.cwd, args.base, args.head, {
-    trustedFunctions: args.trust,
-    ...(args.allowEmpty !== undefined ? { allowEmpty: args.allowEmpty } : {}),
-  });
+  const { deltas, empty, unaccounted, note, directory } = diffAccessAt(
+    args.cwd,
+    args.base,
+    args.head,
+    {
+      trustedFunctions: args.trust,
+      ...(args.allowEmpty !== undefined ? { allowEmpty: args.allowEmpty } : {}),
+    },
+  );
   if (empty) {
     process.stderr.write(
       `aegis: warning: no Supabase SQL under ${args.cwd} on either side (--allow-empty) — nothing was compared; this is not a clean result\n`,
@@ -678,6 +786,10 @@ export function runDiff(args: DiffArgs): number {
     process.stderr.write(
       `aegis: warning: ${args.head ?? 'the working tree'} has no Supabase SQL under ${args.cwd}, but git does not record ${listed(unaccounted)} from ${args.base} as deleted (--allow-empty) — read as removed without being seen; this is not a clean result\n`,
     );
+  }
+  if (note !== undefined) {
+    // Not "warning:", which the Action reads as a comparison that did not read everything.
+    process.stderr.write(`aegis: note: ${note}\n`);
   }
   const headLabel = args.head ?? 'working tree';
   const summary = summarizeDeltas(deltas);
@@ -691,6 +803,7 @@ export function runDiff(args: DiffArgs): number {
       `${renderDeltaMarkdown(deltas, {
         baseRef: args.base,
         headRef: headLabel,
+        ...(directory !== undefined ? { directory } : {}),
         ...(args.maxChars !== undefined ? { maxChars: args.maxChars } : {}),
       })}\n`,
     );

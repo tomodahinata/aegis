@@ -2,7 +2,7 @@ import { buildRlsModel } from '@aegiskit/scanner';
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { type AccessDelta, type DeltaKind, diffAccess } from './diff';
-import { COMMENT_MARKER, renderDeltaMarkdown } from './render';
+import { COMMENT_MARKER, HELP_URL, renderDeltaMarkdown } from './render';
 
 const model = (sql: string) =>
   buildRlsModel([{ path: '/supabase/migrations/0001.sql', text: sql }]);
@@ -253,6 +253,83 @@ describe('renderDeltaMarkdown', () => {
         },
       ),
     );
+  });
+
+  const delta = (d: Partial<AccessDelta>): AccessDelta => ({
+    kind: 'widening',
+    severity: 'high',
+    schema: 'public',
+    table: 't',
+    change: { type: 'rls-disabled' },
+    summary: 's',
+    transitions: [],
+    fingerprint: 'f',
+    ...d,
+  });
+
+  it('PR-authored text in a summary renders as that text: no link, image, mention or markup (property)', () => {
+    const pieces = [
+      ...['a', ' ', '_', '!', '(', ')', '/', '.', '-', '1', ';', 'lt', 'amp', '>', '"', '"'],
+      ...['\\', '|', '`', '[', ']', '*', '~', '$', '&', '<', '@', ':', '//', 'www', '#', 'GH-'],
+      ...['![ok](https://example.invalid/a.png)', '@octocat', 'a/b#1', '&lt;', '$x$'],
+    ];
+    fc.assert(
+      fc.property(fc.array(fc.constantFrom(...pieces), { maxLength: 12 }), (parts) => {
+        const summary = parts.join('');
+        const cell = /^\| 🔴 \| `t` \| (.*) \| \*\*WIDENING\*\* \|$/m.exec(
+          renderDeltaMarkdown([delta({ summary })]),
+        )?.[1];
+        // What a markdown renderer shows: escapes and entities resolved once, left to right.
+        const shown = cell
+          ?.replace(/\\([\\|`[\]*~])|&(amp|lt);/g, (_, ch, name) =>
+            ch !== undefined ? ch : name === 'amp' ? '&' : '<',
+          )
+          .replaceAll('\u200b', '');
+        expect(shown).toBe(summary);
+        const live = cell?.replace(/\\[\\|`[\]*~]|&(?:amp|lt);/g, '');
+        expect(live).not.toMatch(/[\\|`[\]*~&<]/);
+        expect(cell?.replaceAll('\u200b$\u200b', '')).not.toContain('$');
+        expect(cell).not.toMatch(/@[^\u200b]|:\/\/|www\.|#\d|(?<![a-z\d])gh-\d/i);
+      }),
+    );
+  });
+
+  it('cuts a full commit id in the heading, and nothing else', () => {
+    const sha = '0204168'.padEnd(40, 'b');
+    const heading = (baseRef: string): string | undefined =>
+      renderDeltaMarkdown([], { baseRef, headRef: 'working tree' }).split('\n')[2];
+    expect(heading(sha)).toBe('### 🛡️ Aegis access delta (`0204168` → `working tree`)');
+    expect(heading(`${sha}~1`)).toContain(`${sha}~1`);
+    expect(heading('release-0204168')).toContain('`release-0204168`');
+  });
+
+  it('names the directory and the project, and marks line 3 for a host with one comment per directory', () => {
+    const lines = renderDeltaMarkdown([delta({ project: 'apps/a|b' })], {
+      directory: 'apps/my app-->',
+    }).split('\n');
+    expect(lines[1]).toBe('<!-- aegis-policy-diff:conclusion=action-required -->');
+    expect(lines[2]).toBe('<!-- aegis-policy-diff:directory=apps/my%20app--%3e -->');
+    expect(lines[3]).toBe('### 🛡️ Aegis access delta in `apps/my app-->`');
+    expect(lines.filter((l) => l.startsWith('| 🔴'))).toEqual([
+      '| 🔴 | `apps/a\\|b` `t` | s | **WIDENING** |',
+    ]);
+  });
+
+  it('says what to do next only when the verdict asks for something, whatever the length budget', () => {
+    const next = (d: Partial<AccessDelta>, maxChars?: number): boolean =>
+      renderDeltaMarkdown([delta(d)], maxChars === undefined ? {} : { maxChars }).includes(
+        HELP_URL,
+      );
+    expect([next({}), next({ severity: 'notice' }), next({}, 1)]).toEqual([true, true, true]);
+    for (const kind of ['narrowing', 'neutral'] as const) {
+      expect(next({ kind, severity: 'notice' }), kind).toBe(false);
+    }
+    expect(renderDeltaMarkdown([])).not.toContain(HELP_URL);
+  });
+
+  it('a diff with neutral changes alone has a headline', () => {
+    const md = renderDeltaMarkdown([delta({ kind: 'neutral', severity: 'notice' })]);
+    expect(md.split('\n')[4]).toBe('1 neutral.');
   });
 
   it('states "no access-relevant change" (not "safe") for an empty diff', () => {

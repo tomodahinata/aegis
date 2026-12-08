@@ -5,7 +5,7 @@
  * output the tool does not produce.
  */
 
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -15,7 +15,8 @@ import {
   summarizeDeltas,
 } from '@aegiskit/policy-diff';
 import { buildRlsModel } from '@aegiskit/scanner';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { run } from './cli';
 import { sourcesInWorktree } from './commands/diff';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
@@ -51,7 +52,7 @@ describe('examples/rls-diff-demo golden', () => {
     const { deltas } = renderDemo();
     expect(summarizeDeltas(deltas).conclusion).toBe('action-required');
     expect(deltas.map((d) => d.summary)).toContain(
-      'anon can now SELECT every row of public.notes (GRANT added; policy "enable read access for all users" returns all rows)',
+      'anon can now SELECT every row of public.notes (GRANT added; policy "Enable read access for all users" returns all rows)',
     );
   });
 
@@ -79,5 +80,36 @@ describe('examples/rls-diff-demo golden', () => {
 
   it('the root README embeds the demo workflow verbatim, so the documented Action setup is the linted one', () => {
     expect(read(REPO_ROOT, 'README.md')).toContain(read(DEMO, 'workflow.yml'));
+  });
+
+  it('the comment links to a page of this repository', () => {
+    const path = /\/blob\/main\/([^)]+)\)/.exec(renderDemo().markdown)?.[1] ?? '(no link)';
+    expect(existsSync(join(REPO_ROOT, path)), path).toBe(true);
+  });
+});
+
+describe('the AGENTS.md block', () => {
+  const blockIn = (...path: string[]): string | undefined =>
+    /```md\n(## Supabase migrations\n[\s\S]*?)\n```/.exec(read(REPO_ROOT, ...path))?.[1];
+
+  it('is the same in the root README and the CLI README', () => {
+    expect(blockIn('README.md')).toBeDefined();
+    expect(blockIn('packages', 'cli', 'README.md')).toBe(blockIn('README.md'));
+  });
+
+  it('names our package (`aegis` on npm is someone else’s) and a command line the CLI accepts', async () => {
+    const command = /^ {4}npx -y @aegiskit\/cli@latest (.+)$/m.exec(
+      blockIn('README.md') ?? '',
+    )?.[1];
+    expect(command).toBeDefined();
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      // `--help` stops before the diff runs; a flag or command that does not exist still fails.
+      vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+      expect(await run([...(command ?? '').split(' '), '--help'])).toBe(0);
+      expect(stderr.mock.calls).toEqual([]);
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });

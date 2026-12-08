@@ -1,35 +1,21 @@
 # .github/workflows/aegis.yml
 name: Aegis
 
-on:
-  pull_request:
-  push:
-    branches: [main]
+on: pull_request
 
 permissions:
   contents: read
+  pull-requests: write # one comment, updated on each push
 
 jobs:
   aegis:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write # policy-diff posts one sticky comment and updates it on each push
-      security-events: write # upload SARIF to GitHub code scanning
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0 # aegis diff reads the PR's base commit
-          persist-credentials: false # aegis diff reads local commits only; keep the job token off disk
-      # The Action runs on the Node already on PATH and needs Node >= 22.
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - id: aegis
-        uses: tomodahinata/aegis@v1
+          fetch-depth: 2 # the pull request's merge commit and the base it is compared with
+          persist-credentials: false
+      - uses: tomodahinata/aegis@v1
         with:
           policy-diff: true
-      - if: ${{ !cancelled() && steps.aegis.outputs.sarif-file != '' }}
-        uses: github/codeql-action/upload-sarif@v4
-        with:
-          sarif_file: ${{ steps.aegis.outputs.sarif-file }}
+          scan: false # only what this pull request changes; true also scans the whole repository

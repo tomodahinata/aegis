@@ -61,6 +61,8 @@ export interface ScanSummary {
    * a clean summary must never hide them. (An unreadable Supabase SQL directory fails the scan instead.)
    */
   readonly unreadableDirectories: readonly string[];
+  /** There was no Supabase SQL to read: "no findings" then says nothing about RLS. */
+  readonly noSupabaseSql: boolean;
   readonly total: number;
   readonly counts: Summary;
   /** Highest-priority findings first, capped at the requested limit. */
@@ -124,16 +126,21 @@ export function scanAndSummarize(
   options: ScanServiceOptions = {},
 ): ScanSummary {
   const unreadableDirectories: string[] = [];
+  let noSupabaseSql = false;
   const result = scanProject(cwd, {
     ...(options.confineTo !== undefined ? { confineTo: options.confineTo } : {}),
     onUnreadableDirectory: (dir, code) => {
       unreadableDirectories.push(`${relative(cwd, dir) || '.'} (${code})`);
+    },
+    onNoSupabaseSql: () => {
+      noSupabaseSql = true;
     },
   });
   const ordered = [...result.findings].sort(byPriority);
   return {
     scannedFiles: result.scannedFiles,
     unreadableDirectories,
+    noSupabaseSql,
     total: result.findings.length,
     counts: result.summary,
     findings: ordered.slice(0, Math.max(0, limit)).map((finding) => toRow(finding, cwd)),
@@ -149,8 +156,9 @@ export function explainFinding(
 ): FindingDetail | undefined {
   const result = scanProject(cwd, {
     ...(options.confineTo !== undefined ? { confineTo: options.confineTo } : {}),
-    // A skipped directory is scan_project's to report; this call only looks one finding up.
+    // What the scan did not cover is scan_project's to report; this call only looks one finding up.
     onUnreadableDirectory: () => {},
+    onNoSupabaseSql: () => {},
   });
   const finding = result.findings.find((f) => fingerprintFinding(f, cwd) === fingerprint);
   if (finding === undefined) {

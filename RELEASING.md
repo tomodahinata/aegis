@@ -125,10 +125,11 @@ not manage these tags (its tags look like `@aegiskit/cli@0.4.0`), so moving them
 3. Tag that exact commit with an immutable version tag, then move the major tag to it (moving `v1` is a
    tag force-push — the one deliberate exception, done by the owner):
    ```bash
-   git tag -a v1.0.0 "$sha" -m "Aegis Action v1.0.0 (cli $ver)" && git push origin v1.0.0
-   git tag -fa v1 "$sha" -m "Aegis Action v1 -> v1.0.0" && git push --force origin v1
+   tag=v1.x.y   # the new version
+   git tag -a "$tag" "$sha" -m "Aegis Action $tag (cli $ver)" && git push origin "$tag"
+   git tag -fa v1 "$sha" -m "Aegis Action v1 -> $tag" && git push --force origin v1
    ```
-4. Create a GitHub Release from `v1.0.0` in the web UI and tick **Publish this Action to the GitHub
+4. Create a GitHub Release from that tag in the web UI and tick **Publish this Action to the GitHub
    Marketplace** (the Marketplace listing is only offered there).
 
 **Never move `v1` before step 2 succeeds.** Every workflow pinned to `@v1` picks up the move immediately;
@@ -142,7 +143,7 @@ change to the Action's inputs or outputs.
 `mcpName`. The registry checks `mcpName` in the package **as published on npm**, so the order is fixed:
 
 1. Release `@aegiskit/mcp` through the Version PR. Confirm that `npm view @aegiskit/mcp@<ver> mcpName`
-   prints `io.github.tomodahinata/aegis`, and that the package installs with its pinned dependencies:
+   prints `io.github.tomodahinata/aegis-supabase-rls`, and that the package installs with its pinned dependencies:
    ```bash
    tmp=$(mktemp -d) && npm install --prefix "$tmp" --no-save --ignore-scripts --no-audit --no-fund "@aegiskit/mcp@<ver>" && rm -rf "$tmp"   # any error: stop, do not publish to the registry
    ```
@@ -162,13 +163,13 @@ dangerous, use `npm deprecate @aegiskit/<pkg>@<version> "reason — upgrade to <
 finding as safe, deprecate every affected version once the fixed one is on npm, so installs warn:
 
 ```bash
-npm view @aegiskit/policy-diff@0.2.0 version   # the fix must resolve first
-npm deprecate @aegiskit/policy-diff@"<0.2.0" "missed some access widenings; upgrade to >=0.2.0"
-npm deprecate @aegiskit/cli@"<0.4.0" "reports some access widenings and unscannable paths as clean; upgrade to >=0.4.0"
-npm deprecate @aegiskit/mcp@"<0.2.0" "explain_policy_diff missed some access widenings; upgrade to >=0.2.0"
+npm view @aegiskit/policy-diff@0.3.0 version   # the fix must resolve first
+npm deprecate @aegiskit/policy-diff@"<0.3.0" "misses some access widenings; upgrade to >=0.3.0"
+npm deprecate @aegiskit/cli@"<0.5.0" "aegis diff misses some access widenings; upgrade to >=0.5.0"
+npm deprecate @aegiskit/mcp@"<0.3.0" "explain_policy_diff misses some access widenings; upgrade to >=0.3.0"
 ```
 
-(The versions shown are the fail-open fixes in the pending changesets — confirm them in the Version PR.)
+(The versions shown come from the pending changesets — confirm them in the Version PR.)
 This is an owner step: Trusted Publishing only covers `npm publish`, so `npm deprecate` needs your own npm
 login. Say exactly what was missed in the changeset too, so it lands in the CHANGELOG (the
 `@aegiskit/policy-diff` 0.2.0 entry is the model).

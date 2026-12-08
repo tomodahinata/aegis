@@ -159,6 +159,16 @@ export function isAuthoritativeSqlPath(path: string): boolean {
 }
 
 /**
+ * The Supabase project `repoPath` (repo-root-relative, `/` separators) belongs to: the directory that holds
+ * its `supabase/`, or `.` for the repository root. Judged on the FIRST `supabase/{migrations,schemas}/`, as
+ * the migration chain is: a project archived inside another one's migrations is part of that one.
+ */
+export function supabaseProjectOf(repoPath: string): string {
+  const at = /(?:^|\/)supabase\/(?:migrations|schemas)\//.exec(repoPath)?.index ?? 0;
+  return repoPath.slice(0, at) || '.';
+}
+
+/**
  * The path a file under `root` is judged on: `/` + its path from the repository root, with `/`
  * separators — the shape the git side of `aegis diff` judges (`/` + an `ls-tree --full-name` path). An
  * absolute path would let a directory OUTSIDE the repository decide: a checkout at

@@ -136,6 +136,11 @@ export interface AccessDelta {
   readonly fingerprint: string;
   /** Head-side source location when known. */
   readonly loc?: SqlLocation;
+  /**
+   * The Supabase project it belongs to, when the caller compared several and set it (see `aegis diff`).
+   * Part of the delta's identity then: two projects can have the same change, with one fingerprint.
+   */
+  readonly project?: string;
 }
 
 export interface DeltaSummary {

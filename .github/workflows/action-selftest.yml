@@ -14,10 +14,9 @@ concurrency:
   group: action-selftest-${{ github.ref }}
   cancel-in-progress: true
 
-# Least privilege: read-only. The policy-diff path (a pull_request base, pull-requests: write) is not
-# exercised here; the diff, comment and enforce steps' bash (verdict parsing, stderr fencing, trust tokens,
-# the author-scoped sticky comment against a stub gh, the gate) is run by
-# packages/cli/src/action-contract.test.ts instead.
+# Least privilege: read-only, so no PR comment is written here. The diff, comment and enforce steps' bash
+# (verdict parsing, stderr fencing, trust tokens, the author-scoped sticky comment against a stub gh, the
+# gate) is run by packages/cli/src/action-contract.test.ts; one leg below runs the diff on this pull request.
 permissions:
   contents: read
 
@@ -30,6 +29,8 @@ jobs:
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2 # as the README says for policy-diff
       - uses: ./.github/actions/setup
       - name: Build the CLI and its workspace dependencies
         run: pnpm --filter '@aegiskit/cli...' build
@@ -85,6 +86,29 @@ jobs:
               if (!r.partialFingerprints["aegisFingerprint/v2"]) throw new Error("missing aegisFingerprint/v2");
             }
           ' "$SARIF"
+
+      - name: The access delta of this pull request, without the scan
+        id: delta
+        if: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: true
+        uses: ./
+        with:
+          cli-path: packages/cli/dist/main.js
+          working-directory: examples/rls-diff-demo/head
+          policy-diff: 'true'
+          scan: 'false'
+      - name: Assert the access delta was computed, and nothing scanned
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          CONCLUSION: ${{ steps.delta.outputs.policy-diff-conclusion }}
+          SARIF: ${{ steps.delta.outputs.sarif-file }}
+        run: |
+          set -euo pipefail
+          case "$CONCLUSION" in
+            no-change | neutral | attention | action-required) ;;
+            *) echo "::error::no verdict (got '$CONCLUSION')"; exit 1 ;;
+          esac
+          [ -z "$SARIF" ] || { echo "::error::scan: false must not scan"; exit 1; }
 
       - name: Prepare an empty project
         run: mkdir -p "$RUNNER_TEMP/empty"

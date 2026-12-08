@@ -1,5 +1,7 @@
-# Example: run the Aegis security scan in CI and upload SARIF to GitHub code-scanning.
-# Copy to .github/workflows/security.yml in your repo.
+# Example: scan the whole repository in CI and upload SARIF to GitHub code scanning.
+# Copy to .github/workflows/security.yml in your repo. Code scanning is free for public repositories; a
+# private one needs GitHub Code Security, or the upload step fails. For the comment on pull requests that
+# change access, start with the shorter workflow in the README.
 name: Security
 
 on:
@@ -13,14 +15,11 @@ jobs:
     permissions:
       contents: read
       security-events: write # required to upload SARIF
+      actions: read # required to upload SARIF from a private repository
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false # the scan reads files only; keep the job token off disk
-      # The Action uses the Node already on PATH (it never changes it for later steps); it needs >= 22.
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
       - name: Aegis security scan
         id: aegis
         uses: tomodahinata/aegis@v1

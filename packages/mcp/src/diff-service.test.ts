@@ -57,6 +57,29 @@ describe('explainPolicyDiff', () => {
     expect(() => explainPolicyDiff(root, 'no-such-ref-xyz')).toThrow();
   });
 
+  it('ends with a note, inside the cap, when the branch is behind the base', () => {
+    git(root, 'branch', 'feature');
+    const close = join(root, 'supabase', 'migrations', '0002_close.sql');
+    writeFileSync(close, 'drop policy p on public.docs;');
+    git(root, 'add', '-A');
+    git(root, 'commit', '-m', 'close', '--no-gpg-sign');
+    git(root, 'switch', 'feature');
+    const { markdown } = explainPolicyDiff(root, 'main', { maxChars: 1_500 });
+    expect(markdown).toMatch(/\n\nNote: your branch does not contain all of main, .*$/);
+    expect(markdown.length).toBeLessThanOrEqual(1_500);
+  });
+
+  it('says that a widening already committed on the base branch was not compared', () => {
+    const open = join(root, 'supabase', 'migrations', '0002_open.sql');
+    writeFileSync(open, 'create policy open on public.docs for select to anon using (true);');
+    git(root, 'add', '-A');
+    git(root, 'commit', '-m', 'open', '--no-gpg-sign');
+    const { summary, markdown } = explainPolicyDiff(root, 'main');
+    expect(summary.conclusion).toBe('no-change');
+    expect(markdown).toMatch(/\n\nNote: main already contains every commit of your branch, .*$/);
+    expect(explainPolicyDiff(root, 'HEAD~1').summary.conclusion).toBe('action-required');
+  });
+
   it('honors trustedFunctions', () => {
     writeFileSync(
       join(root, 'supabase', 'migrations', '0002_member.sql'),
@@ -138,7 +161,7 @@ describe('explainPolicyDiff — hard cap when the high-severity rows alone excee
       const result = explainPolicyDiff(root, 'main', { maxChars });
       const md = result.markdown;
       expect(md.length).toBeLessThanOrEqual(maxChars);
-      const lines = md.split('\n');
+      const lines = md.replace(/\n\nNote: .*$/, '').split('\n');
       expect(lines[0]).toBe('<!-- aegis-policy-diff -->');
       expect(lines[1]).toBe('<!-- aegis-policy-diff:conclusion=action-required -->');
       // The headline still carries the FULL counts, not the shown subset.

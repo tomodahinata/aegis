@@ -10,6 +10,8 @@ create table public.t (id int primary key, user_id uuid, status text, project_id
 alter table public.t enable row level security;
 create policy own on public.t for select using (auth.uid() = user_id);
 `;
+const readsAll = (name: string): string =>
+  `create policy ${name} on public.t for select using (true);`;
 // A DO block the replay cannot inline, wrapped five ways (engine F3).
 const WRAPS: readonly (readonly [string, (stmt: string) => string])[] = [
   [
@@ -312,6 +314,68 @@ export const REVIEW_MODEL_CASES: readonly OracleCase[] = [
       base: `${N_TABLE} ${enable}`,
       head: `${N_TABLE} ${enable} alter table public.n disable row level security;`,
       widens: true,
+    }),
+  ),
+  // A policy is the name PostgreSQL stores: a quoted one keeps its case and its `""`, and 63 bytes are kept.
+  // The 0.2.0 engine lower-cased it and stripped the quotes, so a DROP of one policy took another away.
+  ...(
+    [
+      [
+        'a new open policy, and a DROP IF EXISTS of its name in lower case',
+        T,
+        `${readsAll('"Enable read access for all users"')}
+         drop policy if exists "enable read access for all users" on public.t;`,
+        true,
+      ],
+      [
+        'a new open policy, and a DROP IF EXISTS of its name without the inner quotes',
+        T,
+        `${readsAll('"a""b"')} drop policy if exists "ab" on public.t;`,
+        true,
+      ],
+      [
+        'an open policy, then an owner-scoped one whose name differs only by case',
+        T,
+        `${readsAll('"Read"')}
+         create policy "read" on public.t for select using (auth.uid() = user_id);`,
+        true,
+      ],
+      [
+        'ALTER POLICY opens the one of two policies whose name is in upper case',
+        `${T} create policy "Read" on public.t for select using (auth.uid() = user_id);
+         create policy "read" on public.t for select using (auth.uid() = user_id);`,
+        'alter policy "Read" on public.t using (true);',
+        true,
+      ],
+      [
+        'a RESTRICTIVE policy with a 70-byte name is dropped by the 63 bytes PostgreSQL kept',
+        `${T} ${readsAll('open')}
+         create policy ${'r'.repeat(70)} on public.t as restrictive for select using (auth.uid() = user_id);`,
+        `drop policy ${'r'.repeat(63)} on public.t;`,
+        true,
+      ],
+      [
+        'CONTROL an open policy dropped by its unquoted name in another case',
+        T,
+        `${readsAll('Open_Read')} drop policy OPEN_READ on public.t;`,
+        false,
+      ],
+      [
+        'CONTROL an owner-scoped policy created again with another case in its name',
+        `${T} create policy "Own rows" on public.t for select using (auth.uid() = user_id);`,
+        `drop policy "Own rows" on public.t;
+         create policy "own rows" on public.t for select using (auth.uid() = user_id);`,
+        false,
+        'a policy under another name is a new policy to the diff, which does not match it to the one dropped',
+      ],
+    ] as const
+  ).map(
+    ([id, base, addition, widens, oracleLimit]): OracleCase => ({
+      id: `policy name: ${id}`,
+      base,
+      head: `${base}\n${addition}`,
+      widens,
+      ...(oracleLimit !== undefined ? { oracleLimit } : {}),
     }),
   ),
 ];
