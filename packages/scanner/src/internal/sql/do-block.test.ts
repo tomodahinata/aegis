@@ -5,6 +5,7 @@
  */
 
 import { describe, expect, it, vi } from 'vitest';
+import { cpuMs } from '../../testing/cpu-time';
 import { CatalogState } from './catalog';
 import { inlineDoBlock } from './do-block';
 import { buildRlsModel } from './model';
@@ -788,9 +789,9 @@ describe('DO-block inlining — a table the migrations never created is not assu
 
 describe('DO-block inlining — crafted bodies are bounded (a model, never a crash)', () => {
   const timed = <R>(run: () => R): { result: R; ms: number } => {
-    const started = process.cpuUsage().user / 1000;
+    const started = cpuMs();
     const result = run();
-    return { result, ms: process.cpuUsage().user / 1000 - started };
+    return { result, ms: cpuMs() - started };
   };
   const NOT_X = "EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'x' AND tablename = 't')";
 

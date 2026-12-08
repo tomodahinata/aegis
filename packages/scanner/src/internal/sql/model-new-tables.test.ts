@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { cpuMs } from '../../testing/cpu-time';
 import { buildRlsModel, type RlsModel, rlsProvablyOff } from './model';
 import { selectIntoTarget } from './patterns';
 
@@ -259,9 +260,9 @@ describe('SELECT … INTO at top level creates a table', () => {
   it('a long query is read in linear time', () => {
     const sql = (n: number): string => `select ${'as into, '.repeat(n)} ${' '.repeat(n)} 1 from t`;
     const elapsed = (text: string): number => {
-      const started = process.cpuUsage().user / 1000;
+      const started = cpuMs();
       selectIntoTarget(text);
-      return process.cpuUsage().user / 1000 - started;
+      return cpuMs() - started;
     };
     elapsed(sql(2000)); // warm-up
     const fastest = (n: number): number => Math.min(...[1, 2, 3, 4, 5].map(() => elapsed(sql(n))));

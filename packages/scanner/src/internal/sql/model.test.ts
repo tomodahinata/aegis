@@ -1,6 +1,7 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { scanSql } from '../../scan-sql';
+import { cpuMs } from '../../testing/cpu-time';
 import { buildRlsModel, type RlsModel } from './model';
 
 const model = (sql: string): RlsModel => buildRlsModel([{ path: '/m/0001.sql', text: sql }]);
@@ -680,9 +681,9 @@ describe('buildRlsModel — cost grows linearly with the history', () => {
     return out.join('\n');
   };
   const elapsed = (sql: string): number => {
-    const started = process.cpuUsage().user / 1000;
+    const started = cpuMs();
     model(sql);
-    return process.cpuUsage().user / 1000 - started;
+    return cpuMs() - started;
   };
 
   it('REVOKE, DROP TABLE and RENAME over 8x the tables cost under 20x the time', () => {
@@ -725,9 +726,9 @@ describe('buildRlsModel — a statement that repeats a pattern head costs linear
     unit.repeat(Math.ceil(bytes / unit.length));
   const literal = (unit: string, bytes: number): string => `'${filled(unit, bytes)}'`;
   const elapsed = (sql: string): number => {
-    const started = process.cpuUsage().user / 1000;
+    const started = cpuMs();
     model(sql);
-    return process.cpuUsage().user / 1000 - started;
+    return cpuMs() - started;
   };
   const cases: readonly (readonly [string, (bytes: number) => string])[] = [
     [

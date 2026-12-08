@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { cpuMs } from '../../testing/cpu-time';
 import { CatalogState, policyStatementTarget, truncateName } from './catalog';
 
 function after(...statements: string[]): CatalogState {
@@ -570,11 +571,11 @@ describe('CatalogState — DROP TABLE and RENAME touch only that relation’s po
   };
   const elapsed = (statements: readonly string[]): number => {
     const c = new CatalogState();
-    const started = process.cpuUsage().user / 1000;
+    const started = cpuMs();
     for (const s of statements) {
       c.observe(s);
     }
-    return process.cpuUsage().user / 1000 - started;
+    return cpuMs() - started;
   };
 
   it('4x the tables cost well under the quadratic 16x', () => {
@@ -860,11 +861,11 @@ describe('CatalogState — a statement that repeats a pattern head is read in li
   const plpgsql = (body: string) =>
     `create function public.f() returns void language plpgsql as $f$\nbegin\n${body}\nend\n$f$`;
   const elapsed = (statement: string): number => {
-    const started = process.cpuUsage().user / 1000;
+    const started = cpuMs();
     for (let i = 0; i < 2; i += 1) {
       new CatalogState().observe(statement);
     }
-    return process.cpuUsage().user / 1000 - started;
+    return cpuMs() - started;
   };
 
   it.each([

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { cpuMs } from '../../testing/cpu-time';
 import { buildRlsModel, type RlsModel } from './model';
 
 /**
@@ -269,9 +270,9 @@ describe('cost', () => {
     model(sql); // warm-up
     return Math.min(
       ...[1, 2, 3].map(() => {
-        const started = process.cpuUsage().user / 1000;
+        const started = cpuMs();
         model(sql);
-        return process.cpuUsage().user / 1000 - started;
+        return cpuMs() - started;
       }),
     );
   };

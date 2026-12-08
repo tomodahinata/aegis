@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { cpuMs } from '../../testing/cpu-time';
 import { buildRlsModel } from './model';
 import { opaqueRevokes } from './opaque-revoke';
 
@@ -153,9 +154,9 @@ describe('cost', () => {
     work(); // warm-up
     return Math.min(
       ...[1, 2, 3].map(() => {
-        const started = process.cpuUsage().user / 1000;
+        const started = cpuMs();
         work();
-        return process.cpuUsage().user / 1000 - started;
+        return cpuMs() - started;
       }),
     );
   };
@@ -172,7 +173,8 @@ describe('cost', () => {
       const text = sql(n);
       return fastest(() => opaqueRevokes(text));
     };
-    expect(time(80_000) / time(10_000)).toBeLessThan(20);
+    // At least 1 ms: the shortest of these takes microseconds, where noise decides the ratio.
+    expect(time(80_000) / Math.max(time(10_000), 1)).toBeLessThan(20);
   });
 
   it('many opaque revokes and calls over many grants: 8x the history costs under 20x the time', () => {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { scanSql } from '../../scan-sql';
+import { cpuMs } from '../../testing/cpu-time';
 import { buildRlsModel, type RlsModel } from './model';
 
 /**
@@ -269,9 +270,9 @@ describe('a SECURITY DEFINER function later code may pin or drop is less certain
       return `${text}${routine(`drop function ${'x'.repeat(n * 128)}`)}`;
     };
     const elapsed = (sql: string): number => {
-      const started = process.cpuUsage().user / 1000;
+      const started = cpuMs();
       model(sql);
-      return process.cpuUsage().user / 1000 - started;
+      return cpuMs() - started;
     };
     const small = history(125);
     const large = history(1_000);

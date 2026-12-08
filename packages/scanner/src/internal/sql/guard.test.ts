@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { cpuMs } from '../../testing/cpu-time';
 import { CatalogState } from './catalog';
 import { evaluateGuard } from './guard';
 
@@ -193,14 +194,14 @@ describe('evaluateGuard — pathological input is bounded (no stack overflow, no
   it('a run of NOTs is stripped in one pass and keeps its parity', () => {
     expect(evaluateGuard(`not not ${exists}`, withPolicy())).toBe(true);
     expect(evaluateGuard(`NOT not NOT ${exists}`, withPolicy())).toBe(false);
-    const started = process.cpuUsage().user / 1000;
+    const started = cpuMs();
     expect(evaluateGuard(`${'not '.repeat(5_000)}${exists}`, withPolicy())).toBe(true);
     expect(evaluateGuard(`${'not '.repeat(20_001)}${exists}`, withPolicy())).toBe(false);
-    expect(process.cpuUsage().user / 1000 - started).toBeLessThan(2_000);
+    expect(cpuMs() - started).toBeLessThan(2_000);
   });
 
   it('nesting beyond the cap is undefined (not inlined), never a RangeError', () => {
-    const started = process.cpuUsage().user / 1000;
+    const started = cpuMs();
     expect(evaluateGuard(`${'('.repeat(5_000)}${exists}${')'.repeat(5_000)}`, withPolicy())).toBe(
       undefined,
     );
@@ -213,7 +214,7 @@ describe('evaluateGuard — pathological input is bounded (no stack overflow, no
         withPolicy(),
       ),
     ).toBe(undefined);
-    expect(process.cpuUsage().user / 1000 - started).toBeLessThan(2_000);
+    expect(cpuMs() - started).toBeLessThan(2_000);
     // Realistic nesting still evaluates.
     expect(evaluateGuard(`${'('.repeat(20)}${exists}${')'.repeat(20)}`, withPolicy())).toBe(true);
   });
@@ -222,9 +223,9 @@ describe('evaluateGuard — pathological input is bounded (no stack overflow, no
 describe('evaluateGuard — an oversized subquery is not matched (the grammar regex backtracks on it)', () => {
   it('a subquery padded far past any real guard is undefined, quickly', () => {
     const padded = `exists (select 1 from pg_policies where policyname = 'Admins can delete'${' '.repeat(50_000)}and tablename = 't')`;
-    const started = process.cpuUsage().user / 1000;
+    const started = cpuMs();
     expect(evaluateGuard(padded, withPolicy())).toBeUndefined();
-    expect(process.cpuUsage().user / 1000 - started).toBeLessThan(1_000);
+    expect(cpuMs() - started).toBeLessThan(1_000);
     // A realistic subquery with 63-byte names is far below the cap.
     const name = 'n'.repeat(63);
     expect(

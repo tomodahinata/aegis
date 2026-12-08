@@ -1,5 +1,6 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
+import { cpuMs } from '../../testing/cpu-time';
 import {
   analyzeForDiff,
   classifyPredicate,
@@ -250,9 +251,9 @@ describe('classifyPredicate', () => {
   describe('REL-01 — bounded cost on adversarial-length input', () => {
     it('classifies a ~200k-char predicate well under budget (no O(n²) blowup)', () => {
       const huge = `auth.uid() = user_id and ${'a'.repeat(200_000)}`;
-      const start = process.cpuUsage().user / 1000;
+      const start = cpuMs();
       const cls = classifyPredicate(huge);
-      const elapsed = process.cpuUsage().user / 1000 - start;
+      const elapsed = cpuMs() - start;
       // Past the cap the predicate is suppressed (fail-secure), not classified by the bounded regexes.
       // This `unknown` assertion is the actual DoS guarantee and is unaffected by instrumentation.
       expect(cls).toBe('unknown');
@@ -268,9 +269,9 @@ describe('classifyPredicate', () => {
       // The raw-length cap now gates BEFORE masking (and the literals use the unrolled-loop form), so a
       // crafted `USING(…)` body is suppressed fail-secure in microseconds instead of hanging the scanner.
       const evil = `auth.jwt() ->> '${"''".repeat(60_000)}'`;
-      const start = process.cpuUsage().user / 1000;
+      const start = cpuMs();
       const cls = classifyPredicate(evil);
-      const elapsed = process.cpuUsage().user / 1000 - start;
+      const elapsed = cpuMs() - start;
       expect(cls).toBe('unknown');
       const budgetMs = process.env['VITEST_COVERAGE'] === '1' ? 2000 : 150;
       expect(elapsed).toBeLessThan(budgetMs);
@@ -357,10 +358,10 @@ describe('classifyPredicate — scalar-subquery wrappers read as the call they w
 
   it('stays linear on a pathological almost-wrapper (REL-01)', () => {
     const evil = `( select auth.uid() ${' '.repeat(7_000)}x`;
-    const start = process.cpuUsage().user / 1000;
+    const start = cpuMs();
     expect(classifyPredicate(evil)).toBe('unknown');
     const budgetMs = process.env['VITEST_COVERAGE'] === '1' ? 2000 : 150;
-    expect(process.cpuUsage().user / 1000 - start).toBeLessThan(budgetMs);
+    expect(cpuMs() - start).toBeLessThan(budgetMs);
   });
 
   it('wrapping a call in (SELECT f() AS x) never changes the class (property)', () => {
@@ -730,10 +731,10 @@ describe('analyzeForDiff — disjunct split and the anonymous-caller proof (B5/B
 
   it('fails closed: over-long input returns undefined, and the length guard keeps it fast (REL-01)', () => {
     const huge = `auth.uid() = user_id ${'or (a = 1) '.repeat(2_000)}`;
-    const t0 = process.cpuUsage().user / 1000;
+    const t0 = cpuMs();
     expect(analyzeForDiff(huge)).toBeUndefined();
     expect(analyzeForDiff('')).toBeUndefined();
-    expect(process.cpuUsage().user / 1000 - t0).toBeLessThan(1_000);
+    expect(cpuMs() - t0).toBeLessThan(1_000);
   });
 
   it('every disjunct is a substring of the input (property)', () => {
@@ -887,12 +888,12 @@ describe('quoted-name normalization — cost grows linearly with the number of n
   const dense = (n: number): string =>
     Array.from({ length: n }, (_, i) => `"Col ${i}" = "auth"."uid"()`).join(' and ');
   const elapsed = (expr: string): number => {
-    const started = process.cpuUsage().user / 1000;
+    const started = cpuMs();
     for (let k = 0; k < 20; k += 1) {
       classifyPredicate(expr);
       analyzeForDiff(expr);
     }
-    return process.cpuUsage().user / 1000 - started;
+    return cpuMs() - started;
   };
 
   it('8x the quoted names cost under 30x the time', () => {
@@ -976,9 +977,9 @@ describe('customCallsIn — PostgreSQL identifier identity (E)', () => {
 
   it('stays linear on long inputs (REL-01)', () => {
     const long = `${'a.'.repeat(2_000)}b(x) ${'"q" '.repeat(500)}`;
-    const t0 = process.cpuUsage().user / 1000;
+    const t0 = cpuMs();
     expect(customCallsIn(long)?.length).toBe(1);
-    expect(process.cpuUsage().user / 1000 - t0).toBeLessThan(1_000);
+    expect(cpuMs() - t0).toBeLessThan(1_000);
   });
 });
 

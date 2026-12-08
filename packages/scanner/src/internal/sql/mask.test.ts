@@ -1,5 +1,6 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
+import { cpuMs } from '../../testing/cpu-time';
 import {
   canonicalSql,
   findTopLevel,
@@ -122,9 +123,9 @@ end $$ -- tail`;
     const open = Array.from({ length: depth }, (_, i) => `$t${i}$ `).join('');
     const close = Array.from({ length: depth }, (_, i) => ` $t${depth - 1 - i}$`).join('');
     const sql = `select ${open}-- c${close}`;
-    const started = process.cpuUsage().user / 1000;
+    const started = cpuMs();
     const stripped = stripSqlComments(sql);
-    expect(process.cpuUsage().user / 1000 - started).toBeLessThan(2_000);
+    expect(cpuMs() - started).toBeLessThan(2_000);
     expect(stripped.length).toBe(sql.length);
   });
 
