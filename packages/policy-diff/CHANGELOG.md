@@ -1,5 +1,32 @@
 # @aegiskit/policy-diff
 
+## 0.3.0
+
+### Minor Changes
+
+- 0aeafa1: The PR comment shows names from the pull request as plain text. A policy name could put an image, a link, an
+  `@mention` or colored math into the comment.
+
+  The comment also says what to do next, with a link to a help page, when the verdict is `action-required` or
+  `attention`. A full commit id in the heading is cut to 7 characters. A diff with neutral changes alone has a
+  headline (it was a lone "."). New: `RenderOptions.directory` and `AccessDelta.project`.
+
+- 0aeafa1: Policy names are now the ones PostgreSQL stores: a quoted name keeps its case and its inner quotes, and every
+  name is cut to 63 bytes. Before, names were lower-cased and lost their quotes, so `DROP POLICY IF EXISTS "enable
+read access for all users"` removed `"Enable read access for all users"` from the model, though not from the
+  database, and the open policy was reported as no change. The same happened with `"a""b"` and `ab`, and with a
+  policy dropped by the first 63 bytes of a longer name. `aegis scan` and `aegis ci` missed findings on such
+  policies too. If you used `@aegiskit/cli` 0.4.0 or earlier, run `aegis scan` again, and `aegis diff` over
+  migrations merged since.
+
+  Deltas and PR comments now show policy names as you wrote them. Changing only the case of a policy name counts
+  as a new policy, as it does in PostgreSQL.
+
+### Patch Changes
+
+- Updated dependencies [0aeafa1]
+  - @aegiskit/scanner@0.5.0
+
 ## 0.2.0
 
 ### Minor Changes
