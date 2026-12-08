@@ -18,7 +18,7 @@ jobs:
         with:
           policy-diff: true
           scan: false
-          working-directory: examples/rls-diff-demo/base
+          working-directory: smoke
       - env:
           GOT: ${{ steps.aegis.outcome }} ${{ steps.aegis.outputs.policy-diff-conclusion }} ${{ steps.aegis.outputs.cli-version }}
         run: |
