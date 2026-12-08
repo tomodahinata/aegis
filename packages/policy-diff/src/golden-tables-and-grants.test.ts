@@ -9,6 +9,7 @@
 import { buildRlsModel } from '@aegiskit/scanner';
 import { describe, expect, it } from 'vitest';
 import { diffAccess, summarizeDeltas } from './diff';
+import { cpuMs } from './testing/cpu-time';
 
 const model = (...files: string[]) =>
   buildRlsModel(
@@ -259,9 +260,9 @@ describe('a grant on listed columns is not the table grant', () => {
         `grant select (${names}) on ${names} to anon; grant select (extra, ${names}) on ${names} to anon;`,
       );
       const elapsed = (): number => {
-        const started = process.cpuUsage().user / 1000;
+        const started = cpuMs();
         expect(diffAccess(base, head)).toHaveLength(n);
-        return process.cpuUsage().user / 1000 - started;
+        return cpuMs() - started;
       };
       elapsed(); // warm-up
       return Math.min(...[1, 2, 3].map(elapsed));

@@ -7,7 +7,7 @@ import { defineConfig } from 'vitest/config';
  * React component / accessibility tests; see `apps/dashboard/vitest.config.ts`.
  */
 
-// The tests that pin linear-time parsing measure CPU time (`process.cpuUsage()`), not wall-clock time, so
+// The tests that pin linear-time parsing measure CPU time (`testing/cpu-time.ts`), not wall-clock time, so
 // other processes on the machine do not change the result.
 //
 // v8 coverage instrumentation inflates run time several-fold, which would flake the handful of

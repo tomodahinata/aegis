@@ -1,5 +1,6 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
+import { cpuMs } from '../../testing/cpu-time';
 import {
   definitionEvaluation,
   type Evaluation,
@@ -192,9 +193,9 @@ describe('parseDoStatement — nesting is capped (a crafted body never overflows
       `DO $$ ${'BEGIN IF true THEN '.repeat(100)}NULL;${' END IF; END;'.repeat(99)} END IF; END $$`,
     ],
   ])('%s → undefined (not inlined), quickly', (_name, text) => {
-    const started = process.cpuUsage().user / 1000;
+    const started = cpuMs();
     expect(parseDoStatement(text)).toBeUndefined();
-    expect(process.cpuUsage().user / 1000 - started).toBeLessThan(2_000);
+    expect(cpuMs() - started).toBeLessThan(2_000);
   });
 });
 

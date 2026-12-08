@@ -53,6 +53,10 @@ jobs:
           title: "chore(release): version packages"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # No git hooks in this step. After publishing, the action pushes one tag per package, all at once,
+          # and each push would run the pre-push gates (the full test suite) in this one checkout. They mirror
+          # the CI checks that main's ruleset already requires on the pull request.
+          LEFTHOOK: "0"
           # No NPM_TOKEN: authentication is npm Trusted Publishing (OIDC) via `id-token: write` above —
           # nothing to leak or expire. Provenance is generated automatically under trusted publishing
           # (npm attaches the signed attestation with no --provenance / NPM_CONFIG_PROVENANCE needed).

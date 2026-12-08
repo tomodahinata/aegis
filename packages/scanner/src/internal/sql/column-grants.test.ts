@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { cpuMs } from '../../testing/cpu-time';
 import { parseColumnRevoke, parseGrant } from './grant-parse';
 import { buildRlsModel } from './model';
 
@@ -80,9 +81,9 @@ describe('GrantInfo.columns', () => {
     const fastest = (n: number): number => {
       const text = sql(n);
       const elapsed = (): number => {
-        const started = process.cpuUsage().user / 1000;
+        const started = cpuMs();
         buildRlsModel([{ path: '/r/supabase/migrations/0001_m.sql', text }]);
-        return process.cpuUsage().user / 1000 - started;
+        return cpuMs() - started;
       };
       elapsed(); // warm-up
       return Math.min(...[1, 2, 3].map(elapsed));

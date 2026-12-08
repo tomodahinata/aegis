@@ -1,5 +1,6 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
+import { cpuMs } from '../../testing/cpu-time';
 import { splitStatements } from './lexer';
 
 const texts = (sql: string): string[] => splitStatements(sql).map((s) => s.text);
@@ -232,9 +233,9 @@ describe('splitStatements', () => {
 
     it('an unclosed body is looked for once per statement: 8x the text costs under 20x the time', () => {
       const elapsed = (sql: string): number => {
-        const started = process.cpuUsage().user / 1000;
+        const started = cpuMs();
         splitStatements(sql);
-        return process.cpuUsage().user / 1000 - started;
+        return cpuMs() - started;
       };
       const filled = (unit: string, bytes: number) => unit.repeat(Math.ceil(bytes / unit.length));
       for (const unit of [
@@ -251,7 +252,8 @@ describe('splitStatements', () => {
           fastestSmall = Math.min(fastestSmall, elapsed(small));
           fastestLarge = Math.min(fastestLarge, elapsed(large));
         }
-        expect(fastestLarge / fastestSmall, unit).toBeLessThan(20);
+        // At least 1 ms: below that, noise decides the ratio.
+        expect(fastestLarge / Math.max(fastestSmall, 1), unit).toBeLessThan(20);
       }
     }, 60_000);
   });

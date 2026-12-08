@@ -8,6 +8,7 @@
 import { buildRlsModel } from '@aegiskit/scanner';
 import { describe, expect, it } from 'vitest';
 import { diffAccess } from './diff';
+import { cpuMs } from './testing/cpu-time';
 
 const model = (sql: string) =>
   buildRlsModel([{ path: '/supabase/migrations/0001.sql', text: sql }]);
@@ -167,9 +168,9 @@ it('many policies on one table: 8x the policies cost under 20x the time', () => 
     const base = model(`${T} ${policies}`);
     const head = model(`${T} ${policies} ${OWN}`);
     const elapsed = (): number => {
-      const started = process.cpuUsage().user / 1000;
+      const started = cpuMs();
       expect(diffAccess(base, head)).toHaveLength(1);
-      return process.cpuUsage().user / 1000 - started;
+      return cpuMs() - started;
     };
     elapsed(); // warm-up
     return Math.min(...[1, 2, 3].map(elapsed));

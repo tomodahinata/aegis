@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { cpuMs } from '../../testing/cpu-time';
 import { buildRlsModel, type RlsModel } from './model';
 
 /**
@@ -219,9 +220,9 @@ describe('schemaGrantCoverage — cost', () => {
           `create table public.t${i} (id int); grant all on all tables in schema public to anon; revoke insert on public.t${i} from anon;`,
       ).join('\n');
     const elapsed = (sql: string): number => {
-      const started = process.cpuUsage().user / 1000;
+      const started = cpuMs();
       model(sql);
-      return process.cpuUsage().user / 1000 - started;
+      return cpuMs() - started;
     };
     const small = history(500);
     const large = history(4000);

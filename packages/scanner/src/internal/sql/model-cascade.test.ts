@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { cpuMs } from '../../testing/cpu-time';
 import { buildRlsModel, type RlsModel, type SqlSource } from './model';
 
 /**
@@ -412,9 +413,9 @@ describe('a history of CASCADE drops costs linear time', () => {
       const fastest = (n: number): number =>
         Math.min(
           ...[1, 2, 3].map(() => {
-            const start = process.cpuUsage().user / 1000;
+            const start = cpuMs();
             model(text(n));
-            return process.cpuUsage().user / 1000 - start;
+            return cpuMs() - start;
           }),
         );
       expect(fastest(4000) / fastest(500)).toBeLessThan(24);
