@@ -87,7 +87,8 @@ describe('GrantInfo.columns', () => {
       elapsed(); // warm-up
       return Math.min(...[1, 2, 3].map(elapsed));
     };
-    expect(fastest(8000) / fastest(1000)).toBeLessThan(20);
+    // Below a few thousand names a run takes milliseconds, and JIT and heap growth decide the ratio.
+    expect(fastest(32_000) / fastest(4_000)).toBeLessThan(20);
   }, 60_000);
 
   it('a script outside the migration chain takes no column of the chain back', () => {
