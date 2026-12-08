@@ -1,0 +1,26 @@
+name: Smoke v1
+on: pull_request
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  smoke:
+    if: ${{ github.head_ref == 'test/v1-1-0-smoke' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: aegis
+        continue-on-error: true
+        uses: tomodahinata/aegis@v1
+        with:
+          policy-diff: true
+          scan: false
+          working-directory: examples/rls-diff-demo/base
+      - env:
+          GOT: ${{ steps.aegis.outcome }} ${{ steps.aegis.outputs.policy-diff-conclusion }} ${{ steps.aegis.outputs.cli-version }}
+        run: |
+          echo "got: $GOT"
+          [ "$GOT" = 'failure action-required 0.5.0' ]
