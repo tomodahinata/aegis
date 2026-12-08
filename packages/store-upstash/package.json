@@ -1,6 +1,6 @@
 {
   "name": "@aegiskit/store-upstash",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Atomic, serverless-correct rate-limit store for Aegis, backed by Upstash Redis.",
   "license": "MIT",
   "type": "module",

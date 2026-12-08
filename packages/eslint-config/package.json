@@ -1,6 +1,6 @@
 {
   "name": "@aegiskit/eslint-config",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "An ESLint flat-config preset that catches Aegis security mistakes at edit time (no false positives).",
   "license": "MIT",
   "type": "module",

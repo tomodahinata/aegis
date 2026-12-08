@@ -1,6 +1,6 @@
 {
   "name": "@aegiskit/core",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Framework-agnostic, edge-safe security primitives for Aegis: CSP, security headers, rate limiting, CSRF/origin, typed env, and security events.",
   "license": "MIT",
   "type": "module",

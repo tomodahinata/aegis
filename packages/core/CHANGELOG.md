@@ -1,5 +1,12 @@
 # @aegiskit/core
 
+## 0.1.1
+
+### Patch Changes
+
+- 25aa26e: Widen `engines.node` from `>=24.0.0` to `>=20.9.0`, the Node floor of Next.js 16, so these libraries install
+  in any app Next.js itself supports. No code changes.
+
 ## 0.1.0
 
 ### Minor Changes
