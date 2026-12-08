@@ -1,6 +1,6 @@
 {
   "name": "@aegiskit/dast",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "description": "Dynamic testing for Aegis: bounded, non-destructive HTTP probes against your own running Next.js/Supabase app, correlated with static findings.",
   "license": "MIT",
   "type": "module",

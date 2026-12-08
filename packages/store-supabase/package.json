@@ -1,6 +1,6 @@
 {
   "name": "@aegiskit/store-supabase",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Persistent Aegis EventStore backed by Supabase/Postgres, shipping a migration with Row Level Security enabled by default.",
   "license": "MIT",
   "type": "module",

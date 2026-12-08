@@ -1,6 +1,6 @@
 {
   "name": "@aegiskit/observability",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Aegis observability: a pluggable EventStore, deterministic posture scoring, and ingestion signature verification for the security dashboard.",
   "license": "MIT",
   "type": "module",

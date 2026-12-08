@@ -1,5 +1,14 @@
 # @aegiskit/dashboard
 
+## 0.0.2
+
+### Patch Changes
+
+- Updated dependencies [25aa26e]
+  - @aegiskit/core@0.1.1
+  - @aegiskit/next@0.1.1
+  - @aegiskit/observability@0.1.1
+
 ## 0.0.1
 
 ### Patch Changes
