@@ -28,9 +28,7 @@ same headline and high-severity rows.
 
 ## Reproduce it locally
 
-Needs Node >= 22, git, and `@aegiskit/cli` 0.4.0 or later. Until 0.4.0 is on npm, build this repository
-(`pnpm install && pnpm build`) and replace `npx @aegiskit/cli` with
-`node <aegis>/packages/cli/dist/main.js`.
+Needs Node >= 22, git, and `@aegiskit/cli` 0.4.0 or later.
 
 ```bash
 AEGIS_REPO=/path/to/your/clone/of/aegis
@@ -59,10 +57,7 @@ pull request.
 2. Push a branch with the migration from `head/` and open a pull request.
 3. The Action posts the comment and fails the job (`policy-diff-conclusion` is `action-required`). On
    GitHub the `###` heading names the base commit SHA instead of `main`; the rest matches
-   `expected-comment.md`. This step has not been run end to end yet.
-
-The workflow uses `tomodahinata/aegis@v1`. The `v1` tag is created at the next release; until then the
-`uses:` line does not resolve.
+   `expected-comment.md`.
 
 ## When the engine changes
 

@@ -120,8 +120,8 @@ jobs:
           sarif_file: ${{ steps.aegis.outputs.sarif-file }}
 ```
 
-- **The `v1` tag is created at the next release.** Until it exists, `tomodahinata/aegis@v1` does not
-  resolve.
+- **`v1`** points to the latest v1 release and moves with each release. Pin a commit SHA if you need a fixed
+  version.
 - **Node:** the Action does not install Node unless you set `node-version`, so add `actions/setup-node`
   (Node 22 or later) before it, as above.
 - **`policy-diff: true`** needs `actions/checkout` with `fetch-depth: 0` (the base commit must be present)
