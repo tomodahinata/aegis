@@ -168,14 +168,19 @@ describe('cost', () => {
       (n: number) => `revoke ${' '.repeat(n)} on ${' '.repeat(n)} from ${' '.repeat(n)}`,
     ],
     ['a long role list', (n: number) => `revoke all on a from r${', r'.repeat(n)}`],
-  ])('reads %s in linear time', (_name, sql) => {
-    const time = (n: number): number => {
-      const text = sql(n);
-      return fastest(() => opaqueRevokes(text));
-    };
-    // At least 1 ms: the shortest of these takes microseconds, where noise decides the ratio.
-    expect(time(80_000) / Math.max(time(10_000), 1)).toBeLessThan(20);
-  });
+  ])(
+    'reads %s in linear time',
+    (_name, sql) => {
+      const time = (n: number): number => {
+        const text = sql(n);
+        return fastest(() => opaqueRevokes(text));
+      };
+      // 16x the text: quadratic costs 256x the time. Linear measures 16x to 36x, since only the long text is
+      // garbage-collected. At least 1 ms: below that, noise decides the ratio.
+      expect(time(320_000) / Math.max(time(20_000), 1)).toBeLessThan(64);
+    },
+    60_000,
+  );
 
   it('many opaque revokes and calls over many grants: 8x the history costs under 20x the time', () => {
     const history = (n: number): string =>
