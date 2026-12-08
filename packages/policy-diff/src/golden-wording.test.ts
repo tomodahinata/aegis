@@ -39,7 +39,7 @@ describe('policy delta wording (scoped to the policy, literally what was compute
     );
     expect([d.kind, d.severity]).toEqual(['widening', 'high']);
     expect(d.summary).toBe(
-      'policy "enable read access for all users" (added) lets anon, authenticated SELECT ALL rows in "notes"',
+      'policy "Enable read access for all users" (added) lets anon, authenticated SELECT ALL rows in "notes"',
     );
     expect(d.summary).not.toMatch(/previously|before:/);
   });

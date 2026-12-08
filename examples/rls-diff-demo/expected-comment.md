@@ -4,14 +4,16 @@
 
 **2 access-widening changes** (2 high).
 
+If nobody asked for this access, fix the migration before you merge. If it is intended, or you are not sure, see [what to do with each verdict](https://github.com/tomodahinata/aegis/blob/main/docs/pr-comment.md).
+
 | | Table | Change | Verdict |
 |---|---|---|---|
-| 🔴 | `notes` | policy "enable read access for all users" (added) lets anon, authenticated SELECT ALL rows in "notes" | **WIDENING** |
-| 🔴 | `notes` | anon can now SELECT every row of public.notes (GRANT added; policy "enable read access for all users" returns all rows) | **WIDENING** |
+| 🔴 | `notes` | policy "Enable read access for all users" (added) lets anon, authenticated SELECT ALL rows in "notes" | **WIDENING** |
+| 🔴 | `notes` | anon can now SELECT every row of public.notes (GRANT added; policy "Enable read access for all users" returns all rows) | **WIDENING** |
 
 <details><summary>Predicates (before → after)</summary>
 
-- `notes` · `enable read access for all users`
+- `notes` · `Enable read access for all users`
   - before: `—`
   - after: `USING (true)`
 

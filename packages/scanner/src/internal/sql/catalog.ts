@@ -7,10 +7,9 @@
  * really did not), so every answer is three-valued: `undefined` means "the migrations ran something this
  * shadow cannot follow" and the caller must not inline the block.
  *
- * Identity is PostgreSQL's, not the access model's: a quoted name keeps its case, an unquoted one folds,
- * and every identifier is cut to 63 bytes (NAMEDATALEN) — `policyname = 'Read'` does not match a policy
- * created as `read`, exactly as in the database. (The access model case-folds quoted policy names for
- * fingerprint stability; a guard answered with that looser identity could skip a CREATE that runs.)
+ * Identity is PostgreSQL's: a quoted name keeps its case, an unquoted one folds, and every identifier is
+ * cut to 63 bytes (NAMEDATALEN) — `policyname = 'Read'` does not match a policy created as `read`, exactly
+ * as in the database. (The access model names its policies the same way, and does not cut other names.)
  *
  * Taint — the statements whose effect on existence cannot be followed statically:
  *  - policy DDL inside a statement that is not itself a readable policy statement (a DO block that is not
@@ -89,7 +88,7 @@ export function truncateName(name: string): string {
 }
 
 /** One identifier as PostgreSQL stores it: folded (quoted keeps case) and truncated. */
-const pgIdent = (raw: string): string => truncateName(foldIdent(raw));
+export const pgIdent = (raw: string): string => truncateName(foldIdent(raw));
 
 /** A schema-qualified relation as PostgreSQL stores it (unqualified ⇒ `public`, the model's convention). */
 function pgRelation(raw: string): { schema: string; table: string } {

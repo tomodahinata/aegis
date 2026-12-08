@@ -35,7 +35,7 @@ BEGIN
     CREATE POLICY "Admins can delete" ON public.t FOR DELETE USING (public.is_admin());
   END IF;
 END $$;`);
-    expect(policies(m)).toEqual(['t.admins can delete:delete:public.is_admin():-']);
+    expect(policies(m)).toEqual(['t.Admins can delete:delete:public.is_admin():-']);
     expect(m.policies[0]?.loc).toEqual({ file: '/m/0.sql', line: 5, column: 5 });
     expect(m.uninterpreted).toEqual([]);
   });

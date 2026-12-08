@@ -534,7 +534,7 @@ describe('buildRlsModel — 0.4 fail-open regressions (B*)', () => {
     expect(m.policies.map((p) => [p.name, p.command, p.roles, p.usingExpr])).toEqual([
       ['owners for select', 'all', ['authenticated'], 'auth.uid() = user_id'],
       // Policy names are case-folded even when quoted (pre-existing identity rule, kept for fingerprints).
-      ['enable read access for all users', 'select', [], 'true'],
+      ['Enable read access for all users', 'select', [], 'true'],
       ['c', 'update', ['authenticated'], 'auth.uid() = user_id'],
       ['using (true)', 'delete', ['authenticated'], 'auth.uid() = user_id'],
     ]);
@@ -788,4 +788,33 @@ describe('buildRlsModel — a statement that repeats a pattern head costs linear
     },
     120_000,
   );
+});
+
+describe('policy names are the ones PostgreSQL stores', () => {
+  const names = (sql: string): string[] => model(sql).policies.map((p) => p.name);
+  const create = (name: string): string => `create policy ${name} on public.t using (true);\n`;
+
+  it('tells names apart by case and inner quotes, and folds an unquoted one', () => {
+    expect(names(create('Read') + create('"Read"') + create('"a""b"') + create('"ab"'))).toEqual([
+      'read',
+      'Read',
+      'a"b',
+      'ab',
+    ]);
+  });
+
+  it('DROP, ALTER … RENAME and CREATE go by that name', () => {
+    expect(names(`${create('"Read"')}drop policy if exists "read" on public.t;`)).toEqual(['Read']);
+    expect(names(`${create('"Read"')}drop policy "Read" on public.t;`)).toEqual([]);
+    expect(names(`${create('read')}drop policy READ on public.t;`)).toEqual([]);
+    expect(names(`${create('"A"')}alter policy "A" on public.t rename to "a";`)).toEqual(['a']);
+  });
+
+  it('cuts a name to 63 bytes, so the first 63 of a longer one drop it', () => {
+    const long = 'x'.repeat(70);
+    expect(names(create(`"${long}"`))).toEqual([long.slice(0, 63)]);
+    expect(names(`${create(`"${long}"`)}drop policy "${long.slice(0, 63)}" on public.t;`)).toEqual(
+      [],
+    );
+  });
 });

@@ -36,14 +36,16 @@ comments:
 
 **2 access-widening changes** (2 high).
 
+If nobody asked for this access, fix the migration before you merge. If it is intended, or you are not sure, see [what to do with each verdict](https://github.com/tomodahinata/aegis/blob/main/docs/pr-comment.md).
+
 | | Table | Change | Verdict |
 |---|---|---|---|
-| 🔴 | `notes` | policy "enable read access for all users" (added) lets anon, authenticated SELECT ALL rows in "notes" | **WIDENING** |
-| 🔴 | `notes` | anon can now SELECT every row of public.notes (GRANT added; policy "enable read access for all users" returns all rows) | **WIDENING** |
+| 🔴 | `notes` | policy "Enable read access for all users" (added) lets anon, authenticated SELECT ALL rows in "notes" | **WIDENING** |
+| 🔴 | `notes` | anon can now SELECT every row of public.notes (GRANT added; policy "Enable read access for all users" returns all rows) | **WIDENING** |
 
 <details><summary>Predicates (before → after)</summary>
 
-- `notes` · `enable read access for all users`
+- `notes` · `Enable read access for all users`
   - before: `—`
   - after: `USING (true)`
 
@@ -61,8 +63,8 @@ diff shows that the access is new.
 
 ## Quick start
 
-Needs Node.js 22 or later. The behavior described here is `@aegiskit/cli` 0.4.0 or later (0.3.0 and
-earlier missed some widenings; see [Accuracy](#accuracy)).
+Needs Node.js 22 or later. The behavior described here is `@aegiskit/cli` 0.5.0 or later (earlier
+versions missed some widenings; see [Accuracy](#accuracy)).
 
 ```bash
 npx @aegiskit/cli scan                                       # RLS, grants and Next.js code in this directory
@@ -74,7 +76,8 @@ npx @aegiskit/cli ci --sarif-out aegis.sarif --annotations   # CI mode: SARIF, G
   that does not exist, a file instead of a directory, or a directory with nothing to scan is an error
   (exit 2); `--allow-empty` accepts an empty directory on purpose.
 - `diff` compares the SQL at `--base` (read from git's object store) with your working tree, or with
-  `--head <ref>`; it never checks anything out. Add `--format markdown` for the PR-comment body, `--format json` for data,
+  `--head <ref>`; it never checks anything out. `--base` is the branch you will merge into; use
+  `origin/master` or `main` if that is what you have. Add `--format markdown` for the PR-comment body, `--format json` for data,
   `--trust public.is_member` to vouch for an authorization helper, and `--strict` to fail on notice-level
   changes too.
 - `scan` and `ci` use `--baseline <file>`, or an `aegis-baseline.json` in the scanned directory, to fail
@@ -86,83 +89,106 @@ npx @aegiskit/cli ci --sarif-out aegis.sarif --annotations   # CI mode: SARIF, G
 # .github/workflows/aegis.yml
 name: Aegis
 
-on:
-  pull_request:
-  push:
-    branches: [main]
+on: pull_request
 
 permissions:
   contents: read
+  pull-requests: write # one comment, updated on each push
 
 jobs:
   aegis:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write # policy-diff posts one sticky comment and updates it on each push
-      security-events: write # upload SARIF to GitHub code scanning
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0 # aegis diff reads the PR's base commit
-          persist-credentials: false # aegis diff reads local commits only; keep the job token off disk
-      # The Action runs on the Node already on PATH and needs Node >= 22.
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - id: aegis
-        uses: tomodahinata/aegis@v1
+          fetch-depth: 2 # the pull request's merge commit and the base it is compared with
+          persist-credentials: false
+      - uses: tomodahinata/aegis@v1
         with:
           policy-diff: true
-      - if: ${{ !cancelled() && steps.aegis.outputs.sarif-file != '' }}
-        uses: github/codeql-action/upload-sarif@v4
-        with:
-          sarif_file: ${{ steps.aegis.outputs.sarif-file }}
+          scan: false # only what this pull request changes; true also scans the whole repository
 ```
 
-- **`v1`** points to the latest v1 release and moves with each release. Pin a commit SHA if you need a fixed
-  version.
-- **Node:** the Action does not install Node unless you set `node-version`, so add `actions/setup-node`
-  (Node 22 or later) before it, as above.
-- **`policy-diff: true`** needs `actions/checkout` with `fetch-depth: 0` (the base commit must be present)
-  and `pull-requests: write`. On pull requests from forks the token is read-only, so the delta goes to the
-  job summary instead of a comment.
-- **The gate:** the job fails on `action-required`. `attention` and `unknown` print a warning, or fail
-  with `strict: true`. An `unknown` from a diff that `allow-empty` accepted only warns, even with
-  `strict: true`.
-- The Action installs the `@aegiskit/cli` version released with the Action ref, with `--ignore-scripts`,
-  and never passes your token to the CLI.
+- **What you see:** one comment when a pull request changes access, and nothing but a green check when it
+  does not. The job fails on a high-severity widening. [What to do with each verdict](./docs/pr-comment.md)
+  covers access you meant to open, and how to start with comments alone.
+- **Private repositories** work the same way. The job needs no paid GitHub feature, no secret and no database.
+- **Forks:** their token is read-only, so the delta goes to the job summary instead of a comment.
+- **Monorepos:** each directory with its own `supabase/` is compared separately. With one job per
+  `working-directory`, each job keeps its own comment.
+- **Other checkouts:** `fetch-depth: 2` is enough for what `actions/checkout` checks out on a pull request. If
+  you check out another ref, such as the PR head, use `fetch-depth: 0`. Prefer the default: another ref is
+  compared with the base commit in the event, which can be older, so a pull request that opens again what the
+  base branch closed since can read as `no-change`.
+- **As a merge gate:** make the job a required check, and turn on "Require branches to be up to date before
+  merging". GitHub does not run the check again when the base branch moves, so an older green check does not
+  cover what was closed there since.
+- **Node:** GitHub-hosted runners already have Node 22 or later. On a runner with an older one, set
+  `node-version: 24`.
+- **`v1`** points to the latest v1 release and moves with each release. `scan: false` and `fetch-depth: 2` need
+  v1.1.0 or later. Pin a commit SHA if you need a fixed
+  version. The Action installs the `@aegiskit/cli` version released with it, with `--ignore-scripts`, and never
+  passes your token to the CLI.
+
+### Scan the whole repository too
+
+`scan: true` (the default) also runs `aegis ci` over the whole `working-directory`: RLS and grants as they
+stand, and your Next.js code. It fails on findings that were there before the pull request, so start with a
+baseline: on your default branch, run `npx @aegiskit/cli scan --update-baseline`, review `aegis-baseline.json`, and commit it. From
+then on only new findings fail.
+
+[`examples/ci.yml`](./examples/ci.yml) adds SARIF upload to GitHub code scanning, which is free for public
+repositories and needs GitHub Code Security for private ones.
 
 | Input | Default | Meaning |
 | --- | --- | --- |
+| `scan` | `true` | Scan the whole `working-directory`. `false` runs the access delta alone, and needs `policy-diff: true` on a `pull_request` event |
 | `severity` | `HIGH` | Severity that fails the scan (`BLOCKER`, `HIGH`, `MEDIUM`, `LOW`, `INFO`) |
 | `strict` | `false` | Fail on findings of any confidence; with `policy-diff`, also fail on `attention` and `unknown` |
 | `working-directory` | `.` | Directory to scan |
 | `sarif-file` | `aegis.sarif` | SARIF path, relative to `working-directory` |
 | `baseline` | (auto) | Baseline file; empty = `aegis-baseline.json` in `working-directory`, if present |
 | `annotations` | `true` | Emit `::error::`/`::warning::` annotations (paths relative to the repository root) |
-| `allow-empty` | `false` | Treat "no scannable files" as clean instead of failing; with `policy-diff`, also accept a diff with no Supabase SQL on either side, or a head with none that git does not record as deleted. Such a diff does not fail the job, even with `strict: true`, but it is never reported as clean: `policy-diff-conclusion` is `unknown`, with a warning and a note in the comment |
-| `policy-diff` | `false` | On `pull_request`, post the RLS access delta as a sticky PR comment |
+| `allow-empty` | `false` | Treat "no scannable files" as clean instead of failing; with `policy-diff`, also accept a diff with no Supabase SQL on either side, or a head with none that git does not record as deleted. Such a diff does not fail the job, even with `strict: true`, but it is never reported as clean: `policy-diff-conclusion` is `unknown`, with a warning. A directory with no Supabase SQL on either side gets no new comment |
+| `policy-diff` | `false` | On `pull_request`, compute the RLS access delta, and post it as one PR comment when access changed |
 | `policy-diff-trust` | (none) | Trusted helpers, separated by spaces or newlines, e.g. `public.is_member public.is_org_admin`. Unquoted ASCII names only (letters, digits, `_`, `.`); use the CLI's `--trust` for quoted names such as `public."Is_Member"` |
 | `github-token` | `github.token` | Token used to post the comment; the CLI never receives it |
 | `comment-author` | (auto) | Login whose marker comment is updated; set it when you use a GitHub App token |
-| `cli-version` | (Action's) | Exact `@aegiskit/cli` version to run (0.4.0 or later) |
+| `cli-version` | (Action's) | Exact `@aegiskit/cli` version to run (0.4.0 or later; 0.4.0 has the misses listed under [Accuracy](#accuracy)) |
 | `cli-path` | (none) | Testing: path to a prebuilt `dist/main.js`; skips the install |
 | `node-version` | (none) | Run `actions/setup-node` with this version (22 or later); this changes `PATH` for later steps |
 
 | Output | Value |
 | --- | --- |
-| `policy-diff-conclusion` | `action-required`, `attention`, `neutral`, `no-change`, or `unknown` (verdict unreadable, or `allow-empty` accepted a diff that did not read all the Supabase SQL; never treat it as clear). Empty when the diff did not run. |
+| `policy-diff-conclusion` | `action-required` (fails the job), `attention` (a warning; fails with `strict: true`), `neutral`, `no-change`, or `unknown` (verdict unreadable, or `allow-empty` accepted a diff that did not read all the Supabase SQL; never treat it as clear). Empty when the diff did not run. |
 | `policy-diff-file` | Path of the rendered access-delta markdown |
 | `sarif-file` | Absolute SARIF path, for `github/codeql-action/upload-sarif`; empty when the scan wrote no SARIF |
 | `cli-version` | The `@aegiskit/cli` version that ran |
+
+## Tell your coding agent to check its migrations
+
+Paste this into `AGENTS.md` (or `CLAUDE.md`). Replace `origin/main` if your default branch is another one.
+
+```md
+## Supabase migrations
+
+After you add or edit SQL under `supabase/migrations/` or `supabase/schemas/`, and before you finish the
+task, run:
+
+    npx -y @aegiskit/cli@latest diff --base origin/main
+
+It prints who can newly read or write what, compared with that branch. Uncommitted files count; no database
+connection is needed. Show the user every widening and every "requires review" row, and ask before you keep
+access they did not request. Do not edit the SQL only to silence the check. No change reported does not mean
+the migration is safe.
+```
 
 ## Use it from your coding agent (MCP)
 
 [`@aegiskit/mcp`](./packages/mcp) gives Claude Code, Cursor, Codex, or any MCP client three read-only
 tools: `scan_project`, `explain_finding` (why a finding is a gap, with a suggested owner-scoped policy for
 RLS gaps), and `explain_policy_diff` (the same access delta as the PR comment, between a git ref and the
-working tree). `--allow-root` needs `@aegiskit/mcp` 0.2.0 or later.
+working tree). The server tells the agent to call `explain_policy_diff` after it writes a migration.
 
 ```bash
 # Claude Code — run in your project directory
@@ -195,7 +221,7 @@ used as an implicit root, so if your client starts servers there, pass `--allow-
 | --- | --- |
 | `0` | Clean run: no high-confidence finding at or above `--severity` (any confidence with `--strict`); `diff` concluded `no-change`, `neutral`, or `attention` (without `--strict`); `--help`, `--version`, `init`, `report`, `fix` preview; `--allow-empty` on an empty directory (with a warning) |
 | `1` | `scan`, `ci`, or `probe` found a finding at that threshold; `diff` is `action-required`, or `attention` with `--strict`; `doctor` found a BLOCKER, a missing live CSP/HSTS header, or a failed fetch |
-| `2` | Usage error: no or unknown command, unknown flag or invalid value, a second path, a path that does not exist, a file instead of a directory, no scannable files (without `--allow-empty`), a target or Supabase SQL directory that cannot be read, a Supabase SQL file that links to a FIFO, device or directory, a missing or malformed baseline, `diff` without `--base` or with an unknown git ref, `diff` with no Supabase SQL on either side (without `--allow-empty`), with Supabase SQL behind a symbolic link or inside a git submodule, with Supabase SQL a sparse checkout (skip-worktree) left out of the working tree, or with a head that did not read base SQL git does not record as deleted (an empty head is accepted with `--allow-empty`) |
+| `2` | Usage error: no or unknown command, unknown flag or invalid value, a second path, a path that does not exist, a file instead of a directory, no scannable files (without `--allow-empty`), a target or Supabase SQL directory that cannot be read, a Supabase SQL file that links to a FIFO, device or directory, a missing or malformed baseline, `init` in a directory without a Next.js app or with its middleware where Next.js does not read it, `diff` without `--base` or with an unknown git ref, `diff` with no Supabase SQL on either side (without `--allow-empty`), with Supabase SQL behind a symbolic link or inside a git submodule, with Supabase SQL a sparse checkout (skip-worktree) left out of the working tree, or with a head that did not read base SQL git does not record as deleted (an empty head is accepted with `--allow-empty`) |
 | `3` | Unexpected internal error |
 
 ## How Aegis relates to other tools
@@ -223,6 +249,12 @@ limits:
   `no-change`.
 - **SQL inside a git submodule elsewhere in the repo** (one not at `supabase/`, `supabase/migrations` or
   `supabase/schemas`): neither side reads it. A submodule at those paths is refused with exit `2`.
+- **`aegis scan` and several Supabase projects:** the diff compares each `supabase/` folder with itself, but
+  `scan` and `ci` read every folder under the directory as one database. With several projects in one
+  repository, run them once per project.
+- **What is already on the base branch:** the diff shows what your side adds to `--base`. On `main` itself, a
+  migration that is committed is on both sides; a note says so. Pass the commit before it, such as `--base
+  HEAD~1`.
 - **Ignored files:** the working tree is read the way git would commit it (tracked files plus untracked
   files that are not ignored), so gitignored SQL is not compared.
 - **Dynamic SQL:** statements built at run time with `EXECUTE` or `format()`. A `DO` block the engine
@@ -250,6 +282,11 @@ limits:
   - A new migration file that sorts before one already applied: files are replayed in name order.
   - `DROP TABLE t; ALTER TABLE s RENAME TO t; CREATE TABLE s (…)`, then the old policy of `t` again.
   - A policy for `anon` that calls a function you passed to `--trust` which lets `anon` in.
+  - A new column (`ALTER TABLE … ADD COLUMN`) or new rows in a table that is already open.
+  - One database split over several `supabase/` folders: a change in one folder to something that a folder
+    later in path order creates. Known cases: `DROP POLICY` of a RESTRICTIVE policy, `CREATE OR REPLACE` of a
+    function its policies call, `GRANT USAGE ON SCHEMA`. Folders are replayed in path order, whatever order
+    you apply them in.
   - `GRANT … ON PARAMETER`, and grants on foreign servers, foreign data wrappers and large objects.
 - **Data-dependent meaning:** whether `status = 'published'` or a membership check is right for your data.
   Predicates beyond its model (`none`, own rows, row state, delegated check, all rows) and helper
@@ -279,14 +316,14 @@ limits:
   been re-run on them. The 9.2% of repositories with at least one finding (91 of 994) is not a
   vulnerability rate. See
   [`research/rls-precision-study`](./research/rls-precision-study).
-- **Diff engine:** a soundness oracle applies a fixed corpus of 337 migration pairs (254 of them widen
+- **Diff engine:** a soundness oracle applies a fixed corpus of 344 migration pairs (259 of them widen
   access) to a real PostgreSQL engine (PGlite) in two Supabase grant postures and measures what `anon` and
   signed-in users can read and write. The gate is zero cases where a measured widening is reported as
-  `no-change` or `neutral`; it currently passes with zero. 22 of the 254 widening cases are reported
+  `no-change` or `neutral`; it currently passes with zero. 22 of the 259 widening cases are reported
   at notice level (`attention`: in the PR comment, but it does not fail CI without `--strict`), among them an
   `ALTER FUNCTION … SECURITY DEFINER` behind a view, a helper function rewritten to `select true`, a
   schema-wide grant run again that newly reaches a view, and a predicate edit that only changes a string
-  literal's case. It over-reports 20 of the 83 non-widening cases, each with a documented reason: what the
+  literal's case. It over-reports 21 of the 85 non-widening cases, each with a documented reason: what the
   oracle cannot observe (attacker-chosen request headers, public Storage buckets, `SET ROLE` through role
   membership) and what the model does not know (a helper body's result, whether a function the migration
   defines is ever called, whether a policy was created before or after a function shadowing a builtin it
@@ -294,14 +331,19 @@ limits:
   and tables outside the migrations that a schema-wide grant reaches, policies outside them on a partitioned
   table, whether `PUBLIC` still holds a grant, tables that default privileges already reached, what a view
   that was created again returns, whether a `CASCADE` had dropped a policy that is created again, whether a
-  routine runs the text it is given). The corpus holds known patterns; it says nothing about patterns outside
+  routine runs the text it is given, that a policy created under another name replaces the one dropped). The corpus holds known patterns; it says nothing about patterns outside
   it, and the known gaps listed above are not in it. See
   [`packages/policy-diff/bench/oracle`](./packages/policy-diff/bench/oracle).
 - **Disclosure:** `@aegiskit/policy-diff` 0.1.0, used by `aegis diff` in `@aegiskit/cli` 0.3.0 and earlier,
-  by the Action, and by `explain_policy_diff` in `@aegiskit/mcp` 0.1.0, reported 198 of those 254 widening
-  cases as `no-change` or `neutral`. The fixes and the patterns are listed under 0.2.0 in the
+  by the Action, and by `explain_policy_diff` in `@aegiskit/mcp` 0.1.0, reported 198 of the 254 widening
+  cases the corpus held at the 0.2.0 release as `no-change` or `neutral`. The fixes and the patterns are listed under 0.2.0 in the
   [`@aegiskit/policy-diff` changelog](./packages/policy-diff/CHANGELOG.md). If you relied on any of these,
   upgrade and re-run `aegis diff --base <ref>` (or `explain_policy_diff`) over migrations merged since.
+  0.2.0 (`@aegiskit/cli` 0.4.0, Action v1.0.0, `@aegiskit/mcp` 0.2.0) could still miss a widening in three
+  situations: policies whose names differ only by case, inner quotes or length, two Supabase projects in one
+  repository, and, in the Action, a pull request that opens again what the base branch had closed after it was
+  opened (fixed for the default checkout, as of each run). `aegis scan` missed findings on policies with such
+  names too. Upgrade and run both again. See the [`@aegiskit/cli` changelog](./packages/cli/CHANGELOG.md).
 
 More measurements: [`research/policy-gate-study`](./research/policy-gate-study) (how often migrations
 change access).
