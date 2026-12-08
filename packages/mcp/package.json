@@ -1,7 +1,8 @@
 {
   "name": "@aegiskit/mcp",
   "version": "0.1.0",
-  "description": "Aegis as a Model Context Protocol server — scan and explain Supabase RLS/authz gaps from inside Claude Code, Cursor, and other MCP agents.",
+  "description": "MCP server for coding agents: Supabase RLS & Next.js authorization checks and RLS access-diff explanations. Static, no DB credentials.",
+  "mcpName": "io.github.tomodahinata/aegis",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -28,7 +29,7 @@
     "@aegiskit/cli": "workspace:*",
     "@aegiskit/policy-diff": "workspace:*",
     "@aegiskit/scanner": "workspace:*",
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "zod": "catalog:"
   },
   "devDependencies": {
@@ -38,18 +39,20 @@
     "vitest": "catalog:"
   },
   "engines": {
-    "node": ">=24.0.0"
+    "node": ">=22.0.0"
   },
   "keywords": [
-    "security",
     "mcp",
     "model-context-protocol",
     "claude-code",
     "cursor",
+    "codex",
     "supabase",
     "rls",
+    "row-level-security",
     "nextjs",
-    "appsec"
+    "authorization",
+    "security"
   ],
   "author": "tomodahinata",
   "homepage": "https://github.com/tomodahinata/aegis/tree/main/packages/mcp#readme",

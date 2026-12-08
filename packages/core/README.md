@@ -1,8 +1,10 @@
 # @aegiskit/core
 
-Framework-agnostic, **edge-safe** security primitives for [Aegis](https://github.com/your-org/aegis). Pure functions with no `node:` or DOM dependencies — they run identically on Node, the edge runtime, and the browser (Web Crypto only).
+Framework-agnostic, **edge-safe** security primitives for [Aegis](https://github.com/tomodahinata/aegis). Pure functions with no `node:` or DOM dependencies — they run identically on Node, the edge runtime, and the browser (Web Crypto only).
 
-Most apps consume these through [`@aegiskit/next`](../next); use `@aegiskit/core` directly for non-Next runtimes or custom integrations.
+> New to Aegis? Start with the CLI: `npx @aegiskit/cli scan` (and `npx @aegiskit/cli diff --base origin/main` for Supabase RLS access changes) — see [`@aegiskit/cli`](https://github.com/tomodahinata/aegis/tree/main/packages/cli#readme).
+
+Most apps consume these through [`@aegiskit/next`](https://github.com/tomodahinata/aegis/tree/main/packages/next#readme); use `@aegiskit/core` directly for non-Next runtimes or custom integrations.
 
 ## What's inside
 

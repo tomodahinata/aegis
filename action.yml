@@ -1,6 +1,6 @@
 name: 'Aegis Security Scan'
-description: 'Run the Aegis application-layer security scanner in CI — SARIF output, GitHub annotations, a failing status on findings, and an optional RLS access-delta PR comment.'
-author: 'Aegis'
+description: 'Supabase RLS & Next.js authorization checks in CI: SARIF, annotations, and an optional RLS access-delta PR comment. Static; no DB credentials.'
+author: 'tomodahinata'
 branding:
   icon: 'shield'
   color: 'blue'
@@ -11,110 +11,415 @@ inputs:
     required: false
     default: 'HIGH'
   strict:
-    description: 'Fail on findings of any confidence (not just high).'
+    description: >-
+      Fail on findings of any confidence (not just high). With `policy-diff: true`, also fail when the
+      access delta needs review (`attention`) or its verdict could not be read (`unknown`).
     required: false
     default: 'false'
   working-directory:
-    description: 'Project root to scan.'
+    description: 'Project directory to scan (relative to the workspace).'
     required: false
     default: '.'
   sarif-file:
-    description: 'Path to write the SARIF report.'
+    description: 'SARIF path, relative to working-directory. The absolute path is exposed as the `sarif-file` output.'
     required: false
     default: 'aegis.sarif'
   baseline:
-    description: 'Optional path to an aegis-baseline.json (fail only on new findings).'
+    description: 'Path to an aegis-baseline.json (fail only on NEW findings). Empty = auto-detect aegis-baseline.json in working-directory.'
     required: false
     default: ''
+  annotations:
+    description: 'Emit GitHub ::error::/::warning:: annotations for findings (paths relative to the repository root).'
+    required: false
+    default: 'true'
+  allow-empty:
+    description: >-
+      Treat "no scannable files" as clean instead of failing (e.g. a matrix leg with no TypeScript or
+      Supabase SQL); with `policy-diff: true`, also accept a diff with no Supabase SQL on either side, or a
+      head with none that git does not record as deleted. Such a diff does not fail the job, even with
+      `strict: true`, but it is never reported as clean: `policy-diff-conclusion` is `unknown`, with a
+      warning and a note in the comment.
+    required: false
+    default: 'false'
   policy-diff:
     description: >-
       On pull_request events, run `aegis diff` between the PR base and head and post the access
       delta ("who can newly read/write what") as a sticky PR comment. Runs entirely in YOUR CI with
       YOUR token — Aegis hosts nothing and is never in the merge path. Requires a checkout with
-      `fetch-depth: 0` (the base ref must be present) and `permissions: pull-requests: write`.
+      `fetch-depth: 0` (the base commit must be present) and `permissions: pull-requests: write`.
     required: false
     default: 'false'
   policy-diff-trust:
-    description: 'Space-separated authorization helper functions to trust in the diff (e.g. "public.is_member public.is_org_admin").'
+    description: >-
+      Authorization helper functions to trust in the diff, separated by spaces or newlines (e.g.
+      `public.is_member public.is_org_admin`). Unquoted ASCII names only (letters, digits, `_`, `.`); for a
+      quoted name such as `public."Is_Member"`, run the CLI's `aegis diff --trust`.
     required: false
     default: ''
   github-token:
-    description: 'Token used to post the policy-diff PR comment (defaults to the workflow token).'
+    description: 'Token used ONLY to post the policy-diff PR comment. The Aegis CLI never receives it.'
     required: false
     default: ${{ github.token }}
+  comment-author:
+    description: >-
+      Login that owns the sticky comment (only that author's marker comment is updated). Empty =
+      `github-actions[bot]` for the default token, else the token's user. Set it for GitHub App tokens.
+    required: false
+    default: ''
+  cli-version:
+    description: 'Exact @aegiskit/cli version to run; this Action ref needs 0.4.0 or later (older CLIs reject flags it passes). Empty = the version released with this Action ref (pin the Action to a tag or SHA).'
+    required: false
+    default: ''
+  cli-path:
+    description: 'Advanced/testing: path to a prebuilt aegis `dist/main.js`; skips the npm install.'
+    required: false
+    default: ''
+  node-version:
+    description: >-
+      Node.js version to set up (>= 22). Empty (default) = use the Node already on PATH, so this Action
+      never changes the Node version your later steps see. Setting it runs actions/setup-node, which
+      DOES change PATH for the rest of the job.
+    required: false
+    default: ''
 
 outputs:
   policy-diff-conclusion:
     description: >-
-      Result of the RLS access-delta gate when `policy-diff: true` (empty otherwise): `action-required`
-      when high-severity widenings were found (the diff step also exits non-zero) or `clear` when none
-      were. Read it from a later step with `if: always()`, since the gate step fails the job on
-      `action-required`. For the full four-valued verdict
-      (`no-change`/`neutral`/`attention`/`action-required`) run `aegis diff --format json` and read
-      `.summary.conclusion`.
+      Verdict of the RLS access delta when `policy-diff: true` ran (empty otherwise):
+      `action-required` (high-severity widening — the Action fails), `attention` (widening or change
+      needing review — a warning; fails with `strict: true`), `neutral`, `no-change`, or `unknown`
+      (the verdict could not be read, or `allow-empty` accepted a diff that did not read all the
+      Supabase SQL — never treat it as clear). Read it from a later step with `if: always()`.
     value: ${{ steps.rls-diff.outputs.conclusion }}
+  policy-diff-file:
+    description: 'Path of the rendered access-delta markdown (empty when the diff did not run).'
+    value: ${{ steps.rls-diff.outputs.body }}
+  sarif-file:
+    description: 'Absolute SARIF path, for github/codeql-action/upload-sarif. Empty when the scan wrote no SARIF (a usage or internal error).'
+    value: ${{ steps.scan.outputs.sarif-file }}
+  cli-version:
+    description: 'The @aegiskit/cli version that ran.'
+    value: ${{ steps.install.outputs.version }}
 
 runs:
   using: 'composite'
   steps:
-    - name: Run aegis ci
-      shell: bash
-      working-directory: ${{ inputs.working-directory }}
-      run: |
-        npx --yes @aegiskit/cli ci \
-          --severity "${{ inputs.severity }}" \
-          ${{ inputs.strict == 'true' && '--strict' || '' }} \
-          ${{ inputs.baseline != '' && format('--baseline {0}', inputs.baseline) || '' }} \
-          --sarif-out "${{ inputs.sarif-file }}" \
-          --annotations
+    - name: Set up Node.js
+      if: ${{ inputs.node-version != '' }}
+      uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+      with:
+        node-version: ${{ inputs.node-version }}
 
-    - name: RLS access delta (aegis diff)
-      id: rls-diff
-      # Advisory by default: the diff exits 1 only on high-severity deltas, and even then the
-      # comment is posted first so reviewers see WHY. Gate merges via branch protection on this
-      # job if you want enforcement — the decision stays in your repo settings, not in Aegis.
-      if: ${{ inputs.policy-diff == 'true' && github.event_name == 'pull_request' }}
+    # Pin the CLI to the version released with this Action ref (never `latest`), install it without
+    # running any package scripts, and never with a token in the environment.
+    - name: Install the pinned Aegis CLI
+      id: install
+      shell: bash
+      env:
+        REQUESTED: ${{ inputs.cli-version }}
+        CLI_PATH: ${{ inputs.cli-path }}
+      run: |
+        set -euo pipefail
+        if ! command -v node > /dev/null; then
+          echo "::error::Aegis needs Node.js >= 22 on PATH. Add actions/setup-node before this step, or set the node-version input."
+          exit 2
+        fi
+        node_major=$(node -p 'process.versions.node.split(".")[0]')
+        if [ "$node_major" -lt 22 ]; then
+          echo "::error::Aegis needs Node.js >= 22 (found $(node --version)). Add actions/setup-node with node-version 22+ before this step, or set the node-version input."
+          exit 2
+        fi
+        # Lowest @aegiskit/cli that accepts every flag the steps below pass (`diff --max-chars`,
+        # `diff --allow-empty`, `ci --allow-empty`). An older CLI rejects them as unknown options (exit 3),
+        # which the diff step would misreport as an unfetched base commit — so refuse it here, with the
+        # real reason. Raise it whenever a step starts passing a newer flag.
+        MIN_CLI=0.4.0
+        # Matched against the WHOLE value with [[ =~ ]]: grep matches line by line, so '1.0.0' plus a
+        # second line passed, reached npm, and wrote extra key=value lines (a second main=) to
+        # GITHUB_OUTPUT below.
+        exact_version='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+        if [ -n "$CLI_PATH" ]; then
+          # The resolved path becomes a `main=` line in GITHUB_OUTPUT, so a CR/LF in it could add lines
+          # (a second main=). Test the RAW input: $(…) strips trailing newlines from the resolved one.
+          if [[ "$CLI_PATH" == *$'\n'* || "$CLI_PATH" == *$'\r'* ]]; then
+            echo "::error::cli-path must be a single-line path (got $(printf '%q' "$CLI_PATH"))."
+            exit 2
+          fi
+          # Not version-gated: cli-path is the self-test hook that runs this checkout's own build, whose
+          # package.json version lags behind its code until the Version PR bumps it.
+          main=$(node -p 'require("node:path").resolve(process.argv[1])' "$CLI_PATH")
+          version=$(node "$main" --version)
+          if [[ ! "$version" =~ $exact_version ]]; then
+            echo "::error::cli-path $main printed an unexpected --version (got $(printf '%q' "$version"))."
+            exit 2
+          fi
+        else
+          version=${REQUESTED:-$(node -p 'require(process.argv[1]).version' "$GITHUB_ACTION_PATH/packages/cli/package.json")}
+          if [[ ! "$version" =~ $exact_version ]]; then
+            # %q keeps a multi-line value on ONE log line, so no part of it can start a workflow command.
+            echo "::error::cli-version must be an exact version such as 0.4.0 (got $(printf '%q' "$version"))."
+            exit 2
+          fi
+          # Numeric compare of MAJOR.MINOR.PATCH; a prerelease of MIN_CLI (e.g. 0.4.0-next.1) is cut from
+          # the same code, so it is accepted.
+          if ! node -e '
+            const core = (v) => v.split("-")[0].split(".").map(Number);
+            const [have, need] = [core(process.argv[1]), core(process.argv[2])];
+            const i = have.findIndex((n, k) => n !== need[k]);
+            process.exit(i === -1 || have[i] > need[i] ? 0 : 1);
+          ' "$version" "$MIN_CLI"; then
+            echo "::error::This Action ref needs @aegiskit/cli >= $MIN_CLI, but resolved $version (from cli-version, or this ref's packages/cli/package.json). Pin the Action to a release tag, or set cli-version to $MIN_CLI or later."
+            exit 2
+          fi
+          prefix="$RUNNER_TEMP/aegis-cli"
+          env -u GH_TOKEN -u GITHUB_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+            npm install --prefix "$prefix" --no-save --ignore-scripts --no-audit --no-fund --loglevel=error \
+            "@aegiskit/cli@$version"
+          main="$prefix/node_modules/@aegiskit/cli/dist/main.js"
+        fi
+        { echo "main=$main"; echo "version=$version"; } >> "$GITHUB_OUTPUT"
+
+    - name: Run aegis ci
+      id: scan
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
-        GH_TOKEN: ${{ inputs.github-token }}
-        BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
-        TRUST: ${{ inputs.policy-diff-trust }}
+        AEGIS_MAIN: ${{ steps.install.outputs.main }}
+        SEVERITY: ${{ inputs.severity }}
+        STRICT: ${{ inputs.strict }}
+        BASELINE: ${{ inputs.baseline }}
+        ALLOW_EMPTY: ${{ inputs.allow-empty }}
+        ANNOTATIONS: ${{ inputs.annotations }}
+        SARIF_FILE: ${{ inputs.sarif-file }}
       run: |
-        set -o pipefail
+        set -euo pipefail
+        # The resolved path becomes a `sarif-file=` line in GITHUB_OUTPUT; a CR/LF in it could add lines.
+        # Refused before the CLI runs, so no SARIF is written and the output stays empty.
+        if [[ "$SARIF_FILE" == *$'\n'* || "$SARIF_FILE" == *$'\r'* ]]; then
+          echo "::error::sarif-file must be a single-line path (got $(printf '%q' "$SARIF_FILE"))."
+          exit 2
+        fi
+        args=(ci --severity "$SEVERITY" --sarif-out "$SARIF_FILE")
+        if [ "$ANNOTATIONS" != 'false' ]; then args+=(--annotations); fi
+        if [ "$STRICT" = 'true' ]; then args+=(--strict); fi
+        if [ -n "$BASELINE" ]; then args+=(--baseline "$BASELINE"); fi
+        if [ "$ALLOW_EMPTY" = 'true' ]; then args+=(--allow-empty); fi
+        # The sarif-file output must name a file THIS run wrote: a usage or internal error (exit 2/3)
+        # writes none, and the documented `sarif-file != ''` guard should then skip upload-sarif rather
+        # than upload a stale file from an earlier run or fail on a missing one.
+        rm -f -- "$SARIF_FILE"
+        set +e
+        env -u GH_TOKEN -u GITHUB_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+          node "$AEGIS_MAIN" "${args[@]}"
+        code=$?
+        set -e
+        if [ -f "$SARIF_FILE" ]; then
+          echo "sarif-file=$(node -p 'require("node:path").resolve(process.argv[1])' "$SARIF_FILE")" >> "$GITHUB_OUTPUT"
+        fi
+        exit "$code"
+
+    # Runs even when the scan failed (!cancelled), so reviewers still get the access delta. Exit 1 from
+    # `aegis diff` is a verdict, not a failure: the comment is posted first and the gate step decides.
+    - name: RLS access delta (aegis diff)
+      id: rls-diff
+      if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.policy-diff == 'true' && github.event_name == 'pull_request' }}
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        AEGIS_MAIN: ${{ steps.install.outputs.main }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        TRUST: ${{ inputs.policy-diff-trust }}
+        ALLOW_EMPTY: ${{ inputs.allow-empty }}
+      run: |
+        set -euo pipefail
         # Validate each trusted-function token as a (schema-qualified) SQL identifier and pass the flags
-        # as a QUOTED array. An unvalidated, unquoted expansion would let a token inject extra CLI flags
-        # (e.g. a second --base pointing at a ref with no delta, silently suppressing a real widening).
+        # as a QUOTED array: an unquoted expansion would let a token inject extra CLI flags (e.g. a second
+        # --base pointing at a ref with no delta, silently suppressing a real widening). `read -a` does
+        # not glob-expand. `-d ''` reads past newlines, so a YAML block-scalar (`|`) list keeps every
+        # helper, not just its first line; read then hits EOF and returns 1, hence `|| true`. [[ =~ ]]
+        # tests the whole token (grep would accept any one valid line of it).
+        read -r -d '' -a tokens <<< "$TRUST" || true
         trust_flags=()
-        for fn in $TRUST; do
-          if ! printf '%s' "$fn" | grep -qE '^[A-Za-z_][A-Za-z0-9_.]*$'; then
-            echo "::error::invalid policy-diff-trust token: '$fn' (must be a SQL identifier)"; exit 2
+        sql_identifier='^[A-Za-z_][A-Za-z0-9_.]*$'
+        for fn in ${tokens[@]+"${tokens[@]}"}; do
+          if [[ ! "$fn" =~ $sql_identifier ]]; then
+            echo "::error::invalid policy-diff-trust token: '$fn' (must be a SQL identifier)"
+            exit 2
           fi
           trust_flags+=(--trust "$fn")
         done
-        # Run the diff first so its exit code (not the comment plumbing) decides the step outcome.
+        # The diff refuses a comparison with no Supabase SQL on either side, and a head that did not read
+        # base SQL git does not record as deleted (exit 2), unless told that an empty leg is intended —
+        # the same switch that lets the scan accept an empty directory.
+        empty_flags=()
+        if [ "$ALLOW_EMPTY" = 'true' ]; then empty_flags+=(--allow-empty); fi
+        out=$(mktemp "$RUNNER_TEMP/aegis-diff.XXXXXX")
+        err=$(mktemp "$RUNNER_TEMP/aegis-diff-err.XXXXXX")
         set +e
-        npx --yes @aegiskit/cli diff --base "$BASE_SHA" "${trust_flags[@]}" --format markdown \
-          > aegis-diff.md 2> aegis-diff.err
+        env -u GH_TOKEN -u GITHUB_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+          node "$AEGIS_MAIN" diff --base "$BASE_SHA" ${trust_flags[@]+"${trust_flags[@]}"} \
+          ${empty_flags[@]+"${empty_flags[@]}"} --format markdown --max-chars 60000 > "$out" 2> "$err"
         diff_exit=$?
         set -e
-        if [ $diff_exit -ge 2 ]; then
-          echo "::error::aegis diff failed (exit $diff_exit)"; cat aegis-diff.err >&2; exit $diff_exit
+        # Show the CLI's stderr on every exit code. It names PR-authored paths (links, submodules,
+        # unaccounted SQL), and a git path can hold CR/LF, so a PR controls whole lines of it: replay it
+        # between ::stop-commands:: and a token drawn only now, so the runner acts on none of it — neither
+        # `::cmd::` nor the legacy `##[cmd]`, which a line prefix would not stop. One stream, so the fence
+        # cannot be reordered around the text; `awk 1` ends the last line, so the resume token is its own.
+        if [ -s "$err" ]; then
+          fence=$(node -p 'crypto.randomUUID()')
+          echo "::stop-commands::$fence"
+          awk 1 "$err"
+          echo "::$fence::"
         fi
-        # Expose the gate outcome so downstream steps can react. `${GITHUB_OUTPUT:-/dev/null}` keeps
-        # this fail-safe if the file is unset (e.g. a local `act` run).
-        if [ $diff_exit -eq 1 ]; then conclusion=action-required; else conclusion=clear; fi
-        echo "conclusion=$conclusion" >> "${GITHUB_OUTPUT:-/dev/null}"
-        # Sticky comment: update the existing marker comment if present, else create one.
-        marker='<!-- aegis-policy-diff -->'
-        existing=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-          --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | head -n1 || true)
-        if [ -n "$existing" ]; then
-          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" \
-            -F body=@aegis-diff.md > /dev/null
+        if [ "$diff_exit" -ge 2 ]; then
+          echo "::error::aegis diff failed (exit $diff_exit). Is the base commit fetched (actions/checkout with fetch-depth: 0), and is supabase/ fully checked out (no sparse checkout, no submodule)?"
+          exit "$diff_exit"
+        fi
+        # Exit 1 is authoritative for action-required. Otherwise read the four-valued verdict from the
+        # renderer's marker line near the top (PR-authored names are escaped into table cells and code
+        # spans, so they can never start a line there). Anything unreadable is `unknown`, never clear.
+        if [ "$diff_exit" -eq 1 ]; then
+          conclusion=action-required
         else
-          gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-            -F body=@aegis-diff.md > /dev/null
+          conclusion=$(sed -n '1,5s/^<!-- aegis-policy-diff:conclusion=\([a-z-]*\) -->$/\1/p' "$out")
+          case "$conclusion" in
+            action-required | attention | neutral | no-change) ;;
+            *) conclusion=unknown ;;
+          esac
         fi
-        exit $diff_exit
+        # A warning beside a verdict means part of the comparison went unread: with --allow-empty, no
+        # Supabase SQL on either side ("nothing was compared"), or base SQL read as removed without being
+        # seen. Never publish that as no-change/neutral: report `unknown`. The gate may excuse it only when
+        # allow-empty accepted exactly that (an intentionally empty leg does not fail, as documented); a
+        # warning this Action does not recognise gets no excuse. Widening verdicts are never lowered.
+        warnings=$(awk '/^aegis: warning:/ { n++; if (index($0, "(--allow-empty)") == 0) other = 1 }
+          END { print (n == 0 ? "none" : other ? "other" : "allow-empty") }' "$err")
+        empty_accepted=false
+        if [ "$warnings" != 'none' ]; then
+          case "$conclusion" in
+            no-change | neutral)
+              conclusion=unknown
+              if [ "$warnings" = 'allow-empty' ] && [ "$ALLOW_EMPTY" = 'true' ]; then empty_accepted=true; fi
+              ;;
+          esac
+          # Make the comment and policy-diff-file agree with the output: rewrite the verdict marker, and
+          # APPEND a fixed note (the markers are read from the first lines; never $err's PR-authored text).
+          awk -v c="$conclusion" '
+            NR <= 5 && /^<!-- aegis-policy-diff:conclusion=[a-z-]* -->$/ { $0 = "<!-- aegis-policy-diff:conclusion=" c " -->" }
+            { print }
+            END {
+              print ""
+              print "> **Not a clean result.** `aegis diff` did not read all of this comparison (with `allow-empty`: no Supabase SQL on one or both sides, or base SQL taken as removed without being seen), so a short or empty table here does not mean the migration was checked. Check the `working-directory` input; the job log has the warning from the CLI."
+            }
+          ' "$out" > "$out.tmp"
+          mv "$out.tmp" "$out"
+        fi
+        {
+          echo "conclusion=$conclusion"
+          echo "body=$out"
+          if [ "$empty_accepted" = 'true' ]; then echo 'empty-accepted=true'; fi
+        } >> "$GITHUB_OUTPUT"
+        cat "$out" >> "$GITHUB_STEP_SUMMARY"
+
+    # Only this step sees the token. Fork PRs get a read-only token, so the delta stays in the job
+    # summary rather than failing the job on a 403.
+    - name: Post or update the sticky PR comment
+      if: ${{ !cancelled() && steps.rls-diff.outcome == 'success' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        BODY: ${{ steps.rls-diff.outputs.body }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        COMMENT_AUTHOR: ${{ inputs.comment-author }}
+        DEFAULT_TOKEN: ${{ inputs.github-token == github.token }}
+      run: |
+        set -euo pipefail
+        if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+          echo "::notice::Fork pull request (read-only token): the access delta is in the job summary."
+          exit 0
+        fi
+        if ! command -v gh > /dev/null; then
+          echo "::warning::gh CLI not found; the access delta is in the job summary."
+          exit 0
+        fi
+        # Backstop for GitHub's 65,536-character comment limit (the CLI already caps at 60,000 and keeps
+        # every high-severity row): keep the head — marker, verdict, highest-severity rows — and link to
+        # the job summary, which has every high-severity row. The closing caveats (the scope footer, and the note the
+        # diff step appends) outlive the cut: they say what the delta does not cover. Matching them by line
+        # start is safe, because PR-authored names can never start a line.
+        node -e '
+          const fs = require("node:fs");
+          const [file, url] = process.argv.slice(1);
+          const limit = 65000;
+          const text = fs.readFileSync(file, "utf8");
+          if (text.length <= limit) process.exit(0);
+          const note = "\n\n> Truncated to fit the PR comment limit; every high-severity row is in the [job summary](" + url + ").\n";
+          const caveats = text.split("\n").filter((l) => /^> \*\*(Scope|Not a clean result)\.\*\*/.test(l));
+          const tail = note + caveats.map((l) => "\n" + l + "\n").join("");
+          const head = text.slice(0, limit - tail.length);
+          fs.writeFileSync(file, head.slice(0, head.lastIndexOf("\n")) + tail);
+        ' "$BODY" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+        author=$COMMENT_AUTHOR
+        if [ -z "$author" ]; then
+          if [ "$DEFAULT_TOKEN" = 'true' ]; then
+            author='github-actions[bot]'
+          else
+            author=$(gh api user --jq .login 2> /dev/null || true)
+          fi
+        fi
+        if [ -z "$author" ]; then
+          echo "::warning::Could not determine the comment author; set the comment-author input to avoid duplicate comments."
+        fi
+        # Only update a marker comment written by OUR author: anyone can post a comment starting with the
+        # marker, and patching theirs would fail (403) or hijack the sticky comment. --paginate so long
+        # threads (> 100 comments) still find it; awk (not `head`) so gh is never SIGPIPE'd.
+        existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" \
+          --jq '.[] | select(.body | startswith("<!-- aegis-policy-diff -->")) | [.id, .user.login] | @tsv' \
+          | awk -F '\t' -v a="$author" '$2 == a && !f { print $1; f = 1 }') || existing=''
+        if [ -n "$existing" ]; then
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$existing" -F "body=@$BODY" > /dev/null \
+            || echo "::warning::Could not update the PR comment (does the job have pull-requests: write?)."
+        else
+          gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -F "body=@$BODY" > /dev/null \
+            || echo "::warning::Could not post the PR comment (does the job have pull-requests: write?)."
+        fi
+
+    # Mirrors the CLI: only action-required fails by default; attention fails under strict. An
+    # unreadable verdict is never reported as clear.
+    - name: Enforce the RLS access-delta gate
+      if: ${{ !cancelled() && steps.rls-diff.outcome == 'success' }}
+      shell: bash
+      env:
+        CONCLUSION: ${{ steps.rls-diff.outputs.conclusion }}
+        EMPTY_ACCEPTED: ${{ steps.rls-diff.outputs.empty-accepted }}
+        STRICT: ${{ inputs.strict }}
+      run: |
+        set -euo pipefail
+        case "$CONCLUSION" in
+          action-required)
+            echo "::error::High-severity RLS access widening; see the PR comment or the job summary."
+            exit 1
+            ;;
+          attention | unknown)
+            # allow-empty accepted a comparison that did not read all the Supabase SQL. It documents that
+            # an intentionally empty leg does not fail, and the CLI exits 0 for --strict --allow-empty, so
+            # this warns even under strict — but the verdict output stays unknown, never clear.
+            if [ "$CONCLUSION" = 'unknown' ] && [ "$EMPTY_ACCEPTED" = 'true' ]; then
+              echo "::warning::allow-empty accepted an RLS access delta that did not read all the Supabase SQL (none on one or both sides): the verdict is unknown, not clean. If this leg should have Supabase SQL, check working-directory; see the job log."
+              exit 0
+            fi
+            if [ "$CONCLUSION" = 'attention' ]; then
+              msg='The RLS access delta has changes that need review (attention); see the PR comment or the job summary.'
+            else
+              msg='Could not read the RLS access-delta verdict (unknown); review the job summary.'
+            fi
+            if [ "$STRICT" = 'true' ]; then
+              echo "::error::$msg"
+              exit 1
+            fi
+            echo "::warning::$msg"
+            ;;
+          *) ;;
+        esac

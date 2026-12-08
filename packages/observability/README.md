@@ -2,6 +2,8 @@
 
 The read/consumer side of Aegis: a pluggable `EventStore`, a deterministic posture score, the canonical severity table, and the ingestion signature verifier. Runs in your dashboard / ingestion service — never on the request hot path.
 
+> New to Aegis? Start with the CLI: `npx @aegiskit/cli scan` (and `npx @aegiskit/cli diff --base origin/main` for Supabase RLS access changes) — see [`@aegiskit/cli`](https://github.com/tomodahinata/aegis/tree/main/packages/cli#readme).
+
 ```ts
 import {
   createMemoryEventStore,

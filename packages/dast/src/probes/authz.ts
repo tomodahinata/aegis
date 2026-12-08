@@ -1,18 +1,8 @@
+import { authHeaders, type Identity } from '@aegiskit/net-safety';
 import type { CapturedResponse } from '../http/evidence';
 import { toHttpExchange } from '../http/evidence';
 import { bodySignature, docsUrlFor, dynamicFinding, getOk, pathOf } from './helpers';
-import type { Identity, Probe, ProbeContext, ProbeMeta } from './types';
-
-function authHeaders(identity: Identity): Record<string, string> {
-  switch (identity.auth.kind) {
-    case 'cookie':
-      return { cookie: identity.auth.cookie };
-    case 'bearer':
-      return { authorization: `Bearer ${identity.auth.token}` };
-    case 'header':
-      return { [identity.auth.name]: identity.auth.value };
-  }
-}
+import type { Probe, ProbeContext, ProbeMeta } from './types';
 
 async function getAs(
   ctx: ProbeContext,

@@ -1,19 +1,21 @@
 /**
- * RLS predicate analysis — the core of "does this policy actually scope rows to the caller?". Two pure,
- * fail-secure responsibilities, deliberately NOT a SQL parser:
+ * RLS predicate analysis — the core of "does this policy actually scope rows to the caller?". Pure and
+ * fail-secure, deliberately NOT a SQL parser. Clause extraction (the body of `USING (…)` / `WITH CHECK
+ * (…)`) is `policy-parse.ts`'s job; this module only reads the extracted expression:
  *
- *  1. `extractClauseBody` — pull the raw expression out of `USING (…)` / `WITH CHECK (…)`, counting
- *     parentheses only over real code (string literals, comments, and dollar-quoted bodies are masked
- *     first, mirroring `lexer.ts`), so a `)` inside `'…'` or a trailing `-- comment` never truncates it.
- *  2. `classifyPredicate` — map a predicate to a `PredicateClass`. The one class that matters is
- *     `authenticated-only`: a predicate that proves a session exists (auth.role()/auth.uid() IS NOT NULL)
- *     but binds no row to the caller — RLS that exists yet lets every logged-in user read every row.
+ *  - `classifyPredicate` — map a predicate to a `PredicateClass`. The one class that matters is
+ *    `authenticated-only`: a predicate that proves a session exists (auth.role()/auth.uid() IS NOT NULL)
+ *    but binds no row to the caller — RLS that exists yet lets every logged-in user read every row.
+ *  - `analyzeForDiff` / `customCallsIn` — the policy diff's reading: per OR-branch class, the anonymous-
+ *    caller proof, owner anchoring, and the custom calls a trusted-function allowlist may vouch for.
  *
  * Recall trade-off (documented, intentional): anything we cannot classify with confidence falls through
  * to `unknown` and is never flagged. On this rule class we prefer a false negative to a false positive —
  * the zero-false-positive gate is the product's trust wedge.
  */
 
+import { CHAR_COMMENT, CHAR_IDENT, CHAR_STRING, continuesIdentifier, scanSql } from './lexer';
+import { findTopLevel, maskNonCode, matchingParen, splitTopLevel, stripOuterParens } from './mask';
 import type { PolicyCommand } from './model';
 
 export type PredicateClass =
@@ -41,176 +43,6 @@ export type PredicateClass =
   // an anon test (`auth.uid() IS NULL`), or an owner binding wrapped in a function (`coalesce(auth.uid(),
   // …)`). An anon CAN satisfy a row-state predicate, so this is the class `rls/anon-writable` keys on.
   | 'unknown';
-
-// ── Clause extraction ────────────────────────────────────────────────────────────────────────────
-
-/** At a `$`, read a dollar-quote tag (`$$` → '', `$tag$` → 'tag'), or undefined. Mirrors `lexer.ts`. */
-function readDollarTag(sql: string, at: number): string | undefined {
-  let j = at + 1;
-  if (/[A-Za-z_]/.test(sql.charAt(j))) {
-    j += 1;
-    while (/[A-Za-z0-9_]/.test(sql.charAt(j))) {
-      j += 1;
-    }
-  }
-  return sql.charAt(j) === '$' ? sql.slice(at + 1, j) : undefined;
-}
-
-/**
- * Return a same-length copy of `sql` with every non-code character (inside single-quoted strings, line/
- * block comments, or dollar-quoted bodies) replaced by a space — newlines preserved. Parentheses and
- * keywords that live inside strings/comments are thereby invisible to the clause scanner, so they can
- * neither be matched as the `USING` keyword nor miscounted as a paren. Replicates the state machine of
- * `lexer.ts` (which is, by contract, a statement *splitter* and is not extended for this).
- *
- * `maskStrings` (default true) controls single-quoted strings only: `false` leaves them intact (used by
- * `maskForClassification`, which needs the JWT-accessor literal to survive its own second pass) while
- * still blanking comments and dollar-quoted bodies. Comments/dollar-quotes are always masked.
- */
-function maskNonCode(sql: string, maskStrings = true): string {
-  const out: string[] = new Array(sql.length);
-  let i = 0;
-  let state: 'normal' | 'line-comment' | 'block-comment' | 'single-quote' | 'dollar-quote' =
-    'normal';
-  let closeToken = '';
-  const keep = (idx: number): void => {
-    out[idx] = sql.charAt(idx);
-  };
-  const blank = (idx: number): void => {
-    out[idx] = sql.charAt(idx) === '\n' ? '\n' : ' ';
-  };
-  const blankRun = (from: number, len: number): void => {
-    for (let k = 0; k < len; k += 1) {
-      blank(from + k);
-    }
-  };
-
-  while (i < sql.length) {
-    const ch = sql.charAt(i);
-    const next = sql.charAt(i + 1);
-    if (state === 'normal') {
-      if (ch === '-' && next === '-') {
-        state = 'line-comment';
-        blankRun(i, 2);
-        i += 2;
-      } else if (ch === '/' && next === '*') {
-        state = 'block-comment';
-        blankRun(i, 2);
-        i += 2;
-      } else if (ch === "'") {
-        state = 'single-quote';
-        if (maskStrings) {
-          blank(i);
-        } else {
-          keep(i);
-        }
-        i += 1;
-      } else if (ch === '$') {
-        const tag = readDollarTag(sql, i);
-        if (tag === undefined) {
-          keep(i);
-          i += 1;
-        } else {
-          closeToken = `$${tag}$`;
-          state = 'dollar-quote';
-          blankRun(i, closeToken.length);
-          i += closeToken.length;
-        }
-      } else {
-        keep(i);
-        i += 1;
-      }
-    } else if (state === 'line-comment') {
-      if (ch === '\n') {
-        state = 'normal';
-      }
-      blank(i);
-      i += 1;
-    } else if (state === 'block-comment') {
-      if (ch === '*' && next === '/') {
-        state = 'normal';
-        blankRun(i, 2);
-        i += 2;
-      } else {
-        blank(i);
-        i += 1;
-      }
-    } else if (state === 'single-quote') {
-      const mark = maskStrings ? blank : keep;
-      if (ch === "'" && next === "'") {
-        if (maskStrings) {
-          blankRun(i, 2); // escaped quote
-        } else {
-          keep(i);
-          keep(i + 1);
-        }
-        i += 2;
-      } else if (ch === "'") {
-        state = 'normal';
-        mark(i);
-        i += 1;
-      } else {
-        mark(i);
-        i += 1;
-      }
-    } else {
-      // dollar-quote
-      if (ch === '$' && sql.startsWith(closeToken, i)) {
-        state = 'normal';
-        blankRun(i, closeToken.length);
-        i += closeToken.length;
-      } else {
-        blank(i);
-        i += 1;
-      }
-    }
-  }
-  return out.join('');
-}
-
-/** Mask comments and dollar-quoted bodies but leave single-quoted strings intact (see `maskNonCode`). */
-function maskNonCodeKeepingStrings(sql: string): string {
-  return maskNonCode(sql, false);
-}
-
-/**
- * Extract the raw expression inside the first top-level `USING (…)` or `WITH CHECK (…)` of a policy
- * statement, or `undefined` if the clause is absent or its parentheses never balance (fail-secure). The
- * returned text is the ORIGINAL (un-masked) slice, so string literals survive for classification.
- */
-export function extractClauseBody(
-  statementText: string,
-  keyword: 'using' | 'with check',
-): string | undefined {
-  const masked = maskNonCode(statementText);
-  const lower = masked.toLowerCase();
-  const kw = keyword === 'using' ? /\busing\b/g : /\bwith\s+check\b/g;
-  let match: RegExpExecArray | null;
-  // biome-ignore lint/suspicious/noAssignInExpressions: idiomatic global-regex iteration
-  while ((match = kw.exec(lower)) !== null) {
-    let j = match.index + match[0].length;
-    while (j < masked.length && /\s/.test(masked.charAt(j))) {
-      j += 1;
-    }
-    if (masked.charAt(j) !== '(') {
-      continue; // this `using`/`with check` is not a clause opener — keep scanning
-    }
-    let depth = 0;
-    for (let k = j; k < masked.length; k += 1) {
-      const c = masked.charAt(k);
-      if (c === '(') {
-        depth += 1;
-      } else if (c === ')') {
-        depth -= 1;
-        if (depth === 0) {
-          return statementText.slice(j + 1, k).trim();
-        }
-      }
-    }
-    return undefined; // opened but never closed → fail secure
-  }
-  return undefined;
-}
 
 // ── Classification ───────────────────────────────────────────────────────────────────────────────
 
@@ -397,8 +229,96 @@ const SAFE_BUILTINS: ReadonlySet<string> = new Set([
 // representations (exact call names here for the call-iteration loop; quote-tolerant regexes there).
 const KNOWN_AUTH_CALLS: ReadonlySet<string> = new Set(['auth.uid', 'auth.jwt', 'auth.role']);
 
+/**
+ * SQL keywords that are followed by `(` in ordinary predicates (`… and (a or b)`, `not (…)`,
+ * `case when (…)`) and so match the call regex although they are not calls. Used ONLY on the
+ * policy-diff side (`customCallsIn`, `analyzeForDiff`): the scanner's `classifyPredicate` keeps its
+ * calibrated behavior (its zero-FP bench was measured with these counted as calls) until a separate,
+ * measured change (N2).
+ */
+const SQL_KEYWORDS: ReadonlySet<string> = new Set([
+  'and',
+  'or',
+  'not',
+  'case',
+  'when',
+  'then',
+  'else',
+  'end',
+  'is',
+  'select',
+  'where',
+  'from',
+  'on',
+  'as',
+  'values',
+  'row',
+  'distinct',
+  'like',
+  'ilike',
+  'between',
+  'filter',
+  'over',
+  'some',
+  'join',
+  'using',
+  'with',
+  'null',
+  'true',
+  'false',
+  'interval',
+  'extract',
+]);
+
+/**
+ * SAFE_BUILTINS the grammar turns into a fixed construct or a `pg_catalog.` call — never a by-name lookup
+ * along the search_path — so no user-defined function can capture an unqualified call to one:
+ * `coalesce(…)` is a CoalesceExpr, `trim(…)` calls `pg_catalog.btrim`, `exists (…)` is a sublink.
+ */
+const GRAMMAR_BUILTINS: ReadonlySet<string> = new Set([
+  'in',
+  'exists',
+  'any',
+  'all',
+  'cast',
+  'array',
+  'coalesce',
+  'nullif',
+  'greatest',
+  'least',
+  'trim',
+  'position',
+  'current_user',
+  'session_user',
+  'current_role',
+]);
+
+/** How the policy diff resolves the calls in a predicate (see {@link customCallsIn}). */
+export interface CallResolution {
+  /**
+   * Unqualified names of the user-defined functions the migrations define in a schema an UNQUALIFIED
+   * call can resolve to (`public`, `extensions`: Supabase's search_path). PostgreSQL picks the best
+   * argument-type match across every schema on the path, so `public.lower(varchar)` beats
+   * `pg_catalog.lower(text)` for a varchar column: a builtin name listed here is no longer known to be
+   * the builtin, and an unqualified call to it is a custom call (unverifiable).
+   */
+  readonly searchPathFunctions?: ReadonlySet<string>;
+}
+
+/** Is `name` (as the call names it) a safe builtin no user-defined function can be shadowing? */
+function isSafeBuiltin(name: string, resolution: CallResolution | undefined): boolean {
+  return (
+    SAFE_BUILTINS.has(name) &&
+    (GRAMMAR_BUILTINS.has(name) || resolution?.searchPathFunctions?.has(name) !== true)
+  );
+}
+
 /** True if the predicate calls a custom (non-builtin, non-recognized-auth) function — an unverifiable delegation. */
-function callsCustomFunction(normalized: string): boolean {
+function callsCustomFunction(
+  normalized: string,
+  keywordAware = false,
+  resolution?: CallResolution,
+): boolean {
   // The identifier run is bounded (`{0,255}`) — THE load-bearing REL-01 fix. The unbounded `[\w.]*`
   // made this O(n²) on a long predicate (a ~200k-char USING() hung scanSql 30-60s). 256 chars can never
   // truncate a real call name (Postgres identifiers cap at 63 bytes), so classification is unchanged.
@@ -410,7 +330,10 @@ function callsCustomFunction(normalized: string): boolean {
     if (KNOWN_AUTH_CALLS.has(name)) {
       continue; // auth.uid()/auth.jwt()/auth.role() — handled by the dedicated checks
     }
-    if (!SAFE_BUILTINS.has(name)) {
+    if (keywordAware && SQL_KEYWORDS.has(name)) {
+      continue;
+    }
+    if (!isSafeBuiltin(name, resolution)) {
       return true; // a custom call — incl. a custom auth.* helper we cannot verify
     }
   }
@@ -435,6 +358,24 @@ const KEEP_PINNED_IDENTITY_LITERAL = new RegExp(
   `${AUTH_ID}${CAST}\\s*=\\s*${SQL_STRING}|${SQL_STRING}${CAST}\\s*=\\s*${AUTH_ID}`,
   'gi',
 );
+
+/** Does the literal ending just before `at` go on past it (`E'a\'…`), or continue on a later line? */
+function literalContinuesAt(kind: Uint8Array, at: number): boolean {
+  let j = at;
+  while (j < kind.length && kind[j] === CHAR_COMMENT) {
+    j += 1; // the whitespace / line-comment gap of a continued literal
+  }
+  return j < kind.length && kind[j] === CHAR_STRING;
+}
+
+/** Does the text at `at` sit inside a literal, or begin a part that continues an earlier one? */
+function literalContinuedFrom(kind: Uint8Array, at: number): boolean {
+  let j = at - 1;
+  while (j >= 0 && kind[j] === CHAR_COMMENT) {
+    j -= 1;
+  }
+  return j >= 0 && kind[j] === CHAR_STRING;
+}
 
 /**
  * Build the string the classification regexes run against: a same-length copy of `expr` with every
@@ -461,17 +402,30 @@ function maskForClassification(expr: string): string {
   // preserved (blanks only), so indices into `firstPass` and `expr` coincide. EVERY subsequent step runs
   // over `firstPass`, never `expr`, so an apostrophe or a `auth.jwt() ->> '…'` that lives inside a comment
   // is already spaces and can neither open a phantom string nor be preserved as a JWT literal.
-  const firstPass = maskNonCodeKeepingStrings(expr);
-  const out = firstPass.split('');
+  const firstPass = maskNonCode(expr, { maskStrings: false });
+  // Strings blanked by the SAME scanner the statement splitter uses (E'…' escapes, continued literals),
+  // so this mask cannot disagree with `maskNonCode` about where a literal ends.
+  const stringsBlanked = maskNonCode(expr);
+  const kind = scanSql(expr);
   const keep = new Set<number>();
   // Mark every char of a match as KEEP, so it survives string-blanking. (A `"` inside such a kept literal is
-  // neutralized later, in `classifyPredicate`'s identifier-quote strip, so it cannot forge a keyword.)
+  // neutralized later, in `normalizeQuotedIdentifiers`, so it cannot forge a keyword.) A
+  // match that cuts a literal in two — it starts or ends INSIDE one, as `'a\' = auth.uid()` does inside
+  // `E'a\' = auth.uid() …'` — is text of that literal, not an operand, and is not kept.
   const markKept = (re: RegExp): void => {
     re.lastIndex = 0; // shared module-level /g regex — the exec-to-null loop resets it, this is a belt
     let m: RegExpExecArray | null;
     // biome-ignore lint/suspicious/noAssignInExpressions: idiomatic global-regex iteration
     while ((m = re.exec(firstPass)) !== null) {
-      for (let k = m.index; k < m.index + m[0].length; k += 1) {
+      const from = m.index;
+      const to = m.index + m[0].length;
+      if (
+        (kind[from] === CHAR_STRING && literalContinuedFrom(kind, from)) ||
+        (kind[to - 1] === CHAR_STRING && literalContinuesAt(kind, to))
+      ) {
+        continue;
+      }
+      for (let k = from; k < to; k += 1) {
         keep.add(k);
       }
     }
@@ -479,69 +433,249 @@ function maskForClassification(expr: string): string {
   markKept(KEEP_JWT_ACCESSOR_LITERAL);
   markKept(KEEP_ROLE_COMPARISON_LITERAL);
   markKept(KEEP_PINNED_IDENTITY_LITERAL);
-  let state: 'normal' | 'single-quote' = 'normal';
-  let i = 0;
-  while (i < firstPass.length) {
-    const ch = firstPass.charAt(i);
-    if (keep.has(i)) {
-      i += 1;
-      continue; // inside a preserved JWT-accessor literal — leave verbatim
-    }
-    if (state === 'normal') {
-      if (ch === "'") {
-        state = 'single-quote';
-        out[i] = ' ';
-      }
-      i += 1;
-    } else {
-      if (ch === "'" && firstPass.charAt(i + 1) === "'") {
-        out[i] = ' ';
-        out[i + 1] = ' ';
-        i += 2; // escaped quote stays inside the string
-      } else if (ch === "'") {
-        state = 'normal';
-        out[i] = ' ';
-        i += 1;
-      } else {
-        out[i] = ch === '\n' ? '\n' : ' ';
-        i += 1;
-      }
-    }
+  const out: string[] = new Array(expr.length);
+  for (let i = 0; i < expr.length; i += 1) {
+    out[i] = keep.has(i) ? firstPass.charAt(i) : stringsBlanked.charAt(i);
   }
   return out.join('');
 }
 
 /**
- * Remove identifier double-quotes so the pg_dump / declarative-`supabase/schemas` quoted form classifies
- * like the bare form (`"auth"."uid"()` → `auth.uid()`, `"public"."is_admin"(` → a custom call). Runs on the
- * already-masked string, where the ONLY single-quoted content left is the literals `maskForClassification`
- * deliberately kept (the JWT-accessor / role-comparison operands).
- *
- * A `"` OUTSIDE a literal is an identifier delimiter → dropped (so `"auth"."role"` splices to `auth.role`).
- * A `"` INSIDE a kept literal is data → replaced with a space, NOT dropped: splicing it out would let a
- * crafted literal forge a keyword — `auth.role() = 'authentic"ated'` would become `'authenticated'` and
- * match SESSION_PROOF, a false positive. Replacing keeps the value distinct (`'authentic ated'`).
+ * Quoted names whose unquoted spelling is NOT the same name: SQL keywords and literals (`"false"` is a
+ * column, `false` a constant), grammar constructs (`"coalesce"(…)` calls a user function, `coalesce(…)` is
+ * a CoalesceExpr), and every other word a classification regex in this module keys on. A quoted name
+ * spelled like one of these is replaced by an opaque name (`normalizeQuotedIdentifiers`), never spliced.
  */
-function stripIdentifierQuotes(masked: string): string {
-  let result = '';
-  let inString = false;
-  for (let i = 0; i < masked.length; i += 1) {
-    const ch = masked.charAt(i);
-    if (ch === "'") {
-      if (inString && masked.charAt(i + 1) === "'") {
-        result += "''"; // SQL-escaped quote — stays inside the literal, does not toggle state
-        i += 1;
-        continue;
-      }
-      inString = !inString;
-      result += ch;
-    } else if (ch === '"') {
-      result += inString ? ' ' : '';
+const QUOTED_NEVER_BARE: ReadonlySet<string> = new Set([
+  ...SQL_KEYWORDS,
+  ...GRAMMAR_BUILTINS,
+  // PostgreSQL reserved / type-function-name keywords and the remaining words the regexes here read.
+  ...[
+    'all',
+    'analyse',
+    'analyze',
+    'any',
+    'array',
+    'asc',
+    'asymmetric',
+    'authorization',
+    'binary',
+    'both',
+    'by',
+    'cast',
+    'check',
+    'collate',
+    'collation',
+    'column',
+    'concurrently',
+    'constraint',
+    'create',
+    'cross',
+    'current_catalog',
+    'current_date',
+    'current_schema',
+    'current_time',
+    'current_timestamp',
+    'default',
+    'deferrable',
+    'desc',
+    'do',
+    'escape',
+    'except',
+    'fetch',
+    'for',
+    'foreign',
+    'freeze',
+    'full',
+    'grant',
+    'group',
+    'having',
+    'initially',
+    'inner',
+    'intersect',
+    'into',
+    'isnull',
+    'key',
+    'lateral',
+    'leading',
+    'left',
+    'limit',
+    'localtime',
+    'localtimestamp',
+    'natural',
+    'no',
+    'notnull',
+    'offset',
+    'only',
+    'order',
+    'outer',
+    'overlaps',
+    'placing',
+    'primary',
+    'references',
+    'returning',
+    'right',
+    'share',
+    'similar',
+    'symmetric',
+    'system_user',
+    'table',
+    'tablesample',
+    'to',
+    'trailing',
+    'union',
+    'unique',
+    'unknown',
+    'update',
+    'user',
+    'variadic',
+    'verbose',
+    'window',
+    'within',
+  ],
+]);
+
+/** Letters an opaque name is spelled with: no keyword, builtin or `auth` name is made of only these. */
+const OPAQUE_LETTERS = 'jqxz';
+
+/** The `index`-th opaque name: `qident_j`, `qident_q`, …, `qident_qj`, … (letters only, never a word). */
+function opaqueName(index: number): string {
+  let n = index;
+  let suffix = '';
+  do {
+    suffix = OPAQUE_LETTERS.charAt(n % OPAQUE_LETTERS.length) + suffix;
+    n = Math.floor(n / OPAQUE_LETTERS.length);
+  } while (n > 0);
+  return `qident_${suffix}`;
+}
+
+/** The text of the quoted identifier `run` (`""` unescaped), or undefined when it never closes. */
+function quotedIdentContent(run: string): string | undefined {
+  let content = '';
+  for (let j = 1; j < run.length; j += 1) {
+    const ch = run.charAt(j);
+    if (ch !== '"') {
+      content += ch;
+    } else if (run.charAt(j + 1) === '"') {
+      content += '"';
+      j += 1;
     } else {
-      result += ch;
+      return j === run.length - 1 ? content : undefined;
     }
   }
-  return result;
+  return undefined;
+}
+
+/**
+ * Rewrite every quoted identifier so the classification regexes read it as the NAME PostgreSQL resolves:
+ *
+ *  - a name that folds back to itself and is no keyword (`"auth"`, `"uid"`, `"user_id"`, `"text"` — the
+ *    pg_dump / declarative-`supabase/schemas` form) is spliced bare, so `"auth"."uid"()` IS `auth.uid()`;
+ *  - every other quoted name — mixed case (`"AUTH"`), a keyword or literal spelling (`"false"`), or one
+ *    holding dots, parentheses or spaces (`"auth.uid() is not null"`) — becomes an opaque name
+ *    (`qident_j`, distinct per distinct name), which no regex can read as a keyword, a literal or an
+ *    `auth.*` call. Splicing such text into the code once read a boolean column `"false"` as deny-all and
+ *    a function `"auth.uid"()` as the session identity — anon-satisfiable policies reported as no access.
+ *
+ * A name glued to a word character on either side (`"x"or true`) gets a separating space, as
+ * PostgreSQL's scanner separates the tokens. Runs on already-masked text, where the ONLY single-quoted
+ * content left is the literals the caller deliberately kept: a `"` INSIDE such a literal is data and
+ * becomes a space, never dropped — splicing it out would let a crafted literal forge a keyword
+ * (`auth.role() = 'authentic"ated'` would read as `'authenticated'` and match SESSION_PROOF).
+ */
+function normalizeQuotedIdentifiers(masked: string): string {
+  // Where a literal or a quoted name starts and ends is the shared scanner's call (E'…' escapes, `""`
+  // inside a name), not a local quote toggle that an apostrophe inside a quoted name could flip.
+  const kind = scanSql(masked);
+  const opaque = new Map<string, string>();
+  // Pieces joined once at the end; the last emitted character is tracked, never read back from a
+  // growing string (reading a concatenated string flattens it — quadratic on quote-dense input).
+  const out: string[] = [];
+  let last = '';
+  let i = 0;
+  while (i < masked.length) {
+    const ch = masked.charAt(i);
+    if (kind[i] !== CHAR_IDENT) {
+      last = ch === '"' ? ' ' : ch;
+      out.push(last);
+      i += 1;
+      continue;
+    }
+    // A maximal CHAR_IDENT run is exactly one quoted name: `""` inside it is an escape, never two names.
+    let end = i + 1;
+    while (end < masked.length && kind[end] === CHAR_IDENT) {
+      end += 1;
+    }
+    const content = quotedIdentContent(masked.slice(i, end));
+    let name: string;
+    if (content !== undefined && PLAIN_PART.test(content) && !QUOTED_NEVER_BARE.has(content)) {
+      name = content;
+    } else {
+      const key = content ?? masked.slice(i, end);
+      name = opaque.get(key) ?? opaqueName(opaque.size);
+      opaque.set(key, name);
+    }
+    if (continuesIdentifier(last)) {
+      out.push(' ');
+    }
+    out.push(name);
+    last = name.charAt(name.length - 1);
+    if (continuesIdentifier(masked.charAt(end))) {
+      out.push(' ');
+      last = ' ';
+    }
+    i = end;
+  }
+  return out.join('');
+}
+
+// One SQL identifier, quoted or bare, length-bounded (REL-01; PostgreSQL caps names at 63 bytes).
+const SQL_IDENT = String.raw`(?:"[^"]{1,63}"|[a-z_][\w$]{0,62})`;
+const QUALIFIED = String.raw`${SQL_IDENT}(?:\s*\.\s*${SQL_IDENT})?`;
+// `( SELECT <fn>() | (<fn>()) [::type …] [AS <alias>] )` — a scalar subquery around a zero-argument call.
+// It is Supabase's `(select auth.uid())` performance idiom exactly as pg_dump / `supabase db dump` print
+// it: `( SELECT "auth"."role"() AS "role")`, quoted alias and all. Groups: 1 the head; 2/3/4 a call in
+// its own parentheses (pg_dump's form before a cast); 5 a bare call; 6 the casts.
+const CALL = String.raw`${QUALIFIED}\s*\(\s*\)`;
+const SCALAR_CALL_WRAPPER = new RegExp(
+  String.raw`(\(\s*select\s+)(?:(\(\s*)(${CALL})(\s*\))|(${CALL}))((?:\s*::\s*${QUALIFIED}(?:\s*\[\s*\])?){0,3})(?:\s+as\s+${SQL_IDENT})?\s*\)`,
+  'gi',
+);
+
+/**
+ * Replace every scalar-subquery wrapper around a zero-argument call with the call itself (and its casts):
+ * the subquery returns exactly the call's value, so `( SELECT "auth"."role"() AS "role") =
+ * 'service_role'::"text"` must classify as `auth.role() = 'service_role'` does. The literal-keeping masks
+ * below only know the unquoted `(select … as uid)` wrapper, so the pg_dump form lost its role literal and
+ * fell to `unknown` — an `rls/anon-writable` false positive on every service_role policy of a dumped
+ * schema. Matched on a masked copy (same indices) so a wrapper spelled inside a literal or a comment is
+ * left alone; repeated for nested wrappers, a bounded number of times.
+ */
+function unwrapScalarCalls(expr: string): string {
+  let current = expr;
+  for (let pass = 0; pass < 3; pass += 1) {
+    const masked = maskNonCode(current);
+    let out = '';
+    let last = 0;
+    let changed = false;
+    for (const m of masked.matchAll(SCALAR_CALL_WRAPPER)) {
+      changed = true;
+      const [whole, head = '', open = '', inner, close = '', bare = '', casts = ''] = m;
+      const call = inner ?? bare;
+      const callStart = m.index + head.length + open.length;
+      const castStart = callStart + call.length + close.length;
+      out +=
+        current.slice(last, m.index) +
+        current.slice(callStart, callStart + call.length) +
+        current.slice(castStart, castStart + casts.length);
+      last = m.index + whole.length;
+    }
+    if (!changed) {
+      return current;
+    }
+    current = out + current.slice(last);
+  }
+  return current;
 }
 
 /**
@@ -549,6 +683,14 @@ function stripIdentifierQuotes(masked: string): string {
  * does NOT trigger a finding. Order matters and is load-bearing — see the inline notes.
  */
 export function classifyPredicate(expr: string | undefined): PredicateClass {
+  return classify(expr, false);
+}
+
+function classify(
+  expr: string | undefined,
+  keywordAware: boolean,
+  resolution?: CallResolution,
+): PredicateClass {
   if (expr === undefined) {
     return 'absent';
   }
@@ -560,9 +702,11 @@ export function classifyPredicate(expr: string | undefined): PredicateClass {
     return 'unknown';
   }
   // Normalize the quoted (pg_dump / declarative) form to the bare form so both classify identically. See
-  // `stripIdentifierQuotes`: identifier `"` are removed, a `"` inside a kept literal is spaced (not removed),
-  // so a crafted literal cannot forge a keyword across the strip.
-  const normalized = stripIdentifierQuotes(maskForClassification(expr))
+  // `normalizeQuotedIdentifiers`: a quoted name is spliced bare only when that is the same name, any
+  // other becomes an opaque name, and a `"` inside a kept literal is spaced (not removed), so neither a
+  // crafted name nor a crafted literal can forge a keyword or an auth call. Scalar-subquery wrappers go
+  // first, so a wrapped call is read exactly as the call (see `unwrapScalarCalls`).
+  const normalized = normalizeQuotedIdentifiers(maskForClassification(unwrapScalarCalls(expr)))
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
@@ -581,7 +725,7 @@ export function classifyPredicate(expr: string | undefined): PredicateClass {
   // Before anything else: a custom function call makes the predicate unverifiable (it may well be a
   // correct multi-tenant check). Suppress. Checked first so `has_access(id) AND auth.uid() IS NOT NULL`
   // is treated as delegated, not as the gap.
-  if (callsCustomFunction(normalized)) {
+  if (callsCustomFunction(normalized, keywordAware, resolution)) {
     return 'function-delegated';
   }
   // A membership subquery is the legitimate "is the caller in this team/org" pattern. Suppress.
@@ -614,35 +758,171 @@ export function classifyPredicate(expr: string | undefined): PredicateClass {
   return 'unknown';
 }
 
+// ── Function-call names, with PostgreSQL's identifier identity ──────────────────────────────────────
+
+/** First character of an unquoted identifier (PostgreSQL's `ident_start`: a letter, `_`, any non-ASCII). */
+const IDENT_START = /[A-Za-z_\u0080-\uffff]/;
+/** A folded name part that the same text, unquoted, folds back to — rendered bare; any other is quoted. */
+const PLAIN_PART = /^[a-z_][a-z0-9_$]*$/;
+
+interface IdentToken {
+  /** The identifier as PostgreSQL resolves it: unquoted folded (ASCII only), quoted exact. */
+  readonly value: string;
+  readonly quoted: boolean;
+  readonly end: number;
+}
+
+/** Read the identifier starting at `i` of masked code, or undefined (also for `""` and an open quote). */
+function readIdent(code: string, i: number): IdentToken | undefined {
+  if (code.charAt(i) === '"') {
+    let value = '';
+    for (let j = i + 1; j < code.length; j += 1) {
+      const ch = code.charAt(j);
+      if (ch !== '"') {
+        value += ch;
+      } else if (code.charAt(j + 1) === '"') {
+        value += '"';
+        j += 1;
+      } else {
+        return value.length > 0 ? { value, quoted: true, end: j + 1 } : undefined;
+      }
+    }
+    return undefined;
+  }
+  if (!IDENT_START.test(code.charAt(i))) {
+    return undefined;
+  }
+  let j = i + 1;
+  while (continuesIdentifier(code.charAt(j))) {
+    j += 1;
+  }
+  // `downcase_identifier` folds ASCII letters only; multibyte characters keep their case.
+  return {
+    value: code.slice(i, j).replace(/[A-Z]+/g, (upper) => upper.toLowerCase()),
+    quoted: false,
+    end: j,
+  };
+}
+
+const skipBlanks = (code: string, i: number): number => {
+  let j = i;
+  while (j < code.length && /\s/.test(code.charAt(j))) {
+    j += 1;
+  }
+  return j;
+};
+
+interface CallSite {
+  /**
+   * The (possibly qualified) name, part by part as PostgreSQL resolves it, then rendered bare when that
+   * is how it folds and quoted otherwise: `Public.Is_Member(` and `"is_member"(` are `public.is_member`
+   * / `is_member`, while `public."Is_Member"(` is `public."Is_Member"` — a different function, which no
+   * allowlist entry for `is_member` may vouch for.
+   */
+  readonly name: string;
+  /** A single unquoted word — the only spelling that can be a keyword before a parenthesis (`and (`). */
+  readonly bareWord: boolean;
+  readonly start: number;
+  /** Index of the call's `(`. */
+  readonly open: number;
+}
+
 /**
- * The custom (non-builtin, non-`auth.uid/jwt/role`) function names a predicate calls, normalized the
- * same way classification is (masked, identifier quotes stripped, lowercased) — the names a
- * `function-delegated` verdict hinges on. Returns `undefined` when the predicate cannot be analyzed
- * (over-length REL-01 guard); a consumer honoring a trusted-function allowlist MUST treat `undefined`
- * as untrusted (fail secure). Shares the exact masking/builtin/auth-call knowledge of
- * `classifyPredicate`, so the two can never drift.
+ * Every `name(` in `code` — text with comments and string literals already masked — read one token at a
+ * time, so a name is never matched from the middle of a longer word (`pwned_ñis_member(` is ONE name,
+ * not `is_member`). Linear: each character is visited a bounded number of times.
  */
-export function customCallsIn(expr: string | undefined): readonly string[] | undefined {
+function callSites(code: string): CallSite[] {
+  const out: CallSite[] = [];
+  let i = 0;
+  while (i < code.length) {
+    const ch = code.charAt(i);
+    if (ch !== '"' && !IDENT_START.test(ch)) {
+      // A digit or `$` run (`1e10`, `$1`) is skipped whole, so no name starts inside it.
+      i += 1;
+      while (continuesIdentifier(ch) && continuesIdentifier(code.charAt(i))) {
+        i += 1;
+      }
+      continue;
+    }
+    const first = readIdent(code, i);
+    if (first === undefined) {
+      i += 1;
+      continue;
+    }
+    const parts: IdentToken[] = [first];
+    let end = first.end;
+    for (;;) {
+      const dot = skipBlanks(code, end);
+      if (code.charAt(dot) !== '.') {
+        break;
+      }
+      const next = readIdent(code, skipBlanks(code, dot + 1));
+      if (next === undefined) {
+        break;
+      }
+      parts.push(next);
+      end = next.end;
+    }
+    const open = skipBlanks(code, end);
+    if (code.charAt(open) === '(') {
+      out.push({
+        name: parts
+          .map(({ value }) => (PLAIN_PART.test(value) ? value : `"${value.replace(/"/g, '""')}"`))
+          .join('.'),
+        bareWord: parts.length === 1 && !first.quoted,
+        start: i,
+        open,
+      });
+    }
+    i = end;
+  }
+  return out;
+}
+
+/**
+ * A call of a custom function: not a recognized `auth.*` call, a safe builtin, or a keyword (`and (`).
+ * A grammar construct is one only when spelled as a bare word: `"coalesce"(…)` looks a function of that
+ * name up on the search_path, exactly as `normalizeQuotedIdentifiers` makes classification read it.
+ */
+function isCustomCall(call: CallSite, resolution: CallResolution | undefined): boolean {
+  return (
+    !KNOWN_AUTH_CALLS.has(call.name) &&
+    !(
+      isSafeBuiltin(call.name, resolution) &&
+      (call.bareWord || !GRAMMAR_BUILTINS.has(call.name))
+    ) &&
+    !(call.bareWord && SQL_KEYWORDS.has(call.name))
+  );
+}
+
+/**
+ * The custom (non-builtin, non-`auth.uid/jwt/role`, non-keyword) function names a predicate calls — the
+ * names a `function-delegated` verdict hinges on — with PostgreSQL's identity (see {@link CallSite.name}):
+ * an unquoted name folds to lower case, a quoted one keeps its exact spelling, so a trusted-function
+ * allowlist can never vouch for a look-alike (`public."Is_Member"`) that is a different function. Calls
+ * inside comments and string literals are not calls. SQL keywords (`and (`, `not (`) are excluded, so a
+ * trusted helper combined with a parenthesized condition can still be trusted (N2). Returns `undefined`
+ * when the predicate cannot be analyzed (over-length REL-01 guard); a consumer honoring a
+ * trusted-function allowlist MUST treat `undefined` as untrusted (fail secure). With `resolution`, an
+ * unqualified call to a builtin name the migrations also define is reported too (it may run theirs).
+ */
+export function customCallsIn(
+  expr: string | undefined,
+  resolution?: CallResolution,
+): readonly string[] | undefined {
   if (expr === undefined) {
     return [];
   }
   if (expr.length > MAX_CLASSIFY_LEN) {
     return undefined;
   }
-  const normalized = stripIdentifierQuotes(maskForClassification(expr))
-    .replace(/\s+/g, ' ')
-    .trim()
-    .toLowerCase();
   const seen = new Set<string>();
   const out: string[] = [];
-  const callRe = /([a-z_][\w.]{0,255})\s*\(/g;
-  let m: RegExpExecArray | null;
-  // biome-ignore lint/suspicious/noAssignInExpressions: idiomatic global-regex iteration
-  while ((m = callRe.exec(normalized)) !== null) {
-    const name = m[1] ?? '';
-    if (!KNOWN_AUTH_CALLS.has(name) && !SAFE_BUILTINS.has(name) && !seen.has(name)) {
-      seen.add(name);
-      out.push(name); // first-occurrence order preserved; the Set only replaces the O(k) dedup scan
+  for (const call of callSites(maskNonCode(expr))) {
+    if (isCustomCall(call, resolution) && !seen.has(call.name)) {
+      seen.add(call.name);
+      out.push(call.name); // first-occurrence order preserved; the Set only replaces the O(k) dedup scan
     }
   }
   return out;
@@ -694,4 +974,412 @@ export function isAuthenticatedOnlyGap(policy: {
     return true;
   }
   return policy.command !== 'select' && policy.checkClass === 'authenticated-only';
+}
+
+// ── Diff-side analysis: disjunct split + anonymous-caller proof ─────────────────────────────────────
+
+/** One top-level OR-branch of a predicate, as the policy diff reasons about it. */
+export interface DisjunctAnalysis {
+  /** The disjunct's original text. */
+  readonly expr: string;
+  /** Class of this disjunct alone (keyword-aware: `and (` is not a call). */
+  readonly cls: PredicateClass;
+  /**
+   * False when the disjunct hides boolean structure its class cannot see — a nested OR, CASE, NOT
+   * (other than IS NOT NULL), `<>`/`!=`, IS [NOT] DISTINCT/TRUE/FALSE, or a coalesce/nullif/greatest/
+   * least/concat call. `auth.uid() = coalesce(user_id, auth.uid())` "looks" owner-bound but is not.
+   */
+  readonly simple: boolean;
+  /**
+   * True ONLY when an anonymous caller provably can never satisfy the disjunct: it is a pure AND-chain
+   * one of whose conjuncts is an identity anchor (`auth.uid() = col`, `auth.uid() IS NOT NULL`, a role
+   * gate on a literal other than 'anon', …) or a single-level EXISTS/IN membership subquery whose WHERE
+   * carries such an anchor. Under PostgreSQL's three-valued logic a null identity makes that conjunct
+   * null/false, and an AND with a null/false conjunct is never true. Anything else — OR/CASE/NOT,
+   * aggregates, nested subqueries, `current_setting('request.headers')`, an `'anon'` literal — is
+   * "not proven" (false), never assumed safe.
+   */
+  readonly anonUnsat: boolean;
+  /**
+   * True ONLY when a top-level AND-conjunct binds the caller's identity to a plain column —
+   * `auth.uid() = user_id`, `auth.uid() IN (sender_id, receiver_id)`, `auth.uid() = ANY (member_ids)`
+   * (casts, case folds and the `(select auth.uid())` wrapper allowed). AND only narrows, so such a
+   * conjunct bounds the disjunct to the caller's own rows. `cls` cannot tell: `owner-bound` is a
+   * substring verdict that `auth.uid() = auth.uid()` (every row), `auth.uid() = owner IS NOT NULL`
+   * (`(… = owner) IS NOT NULL`: every row) and `(auth.uid() = owner) = false` (everyone else's rows)
+   * satisfy too — so "only rows they own" may be claimed for an owner-bound disjunct only when this holds.
+   */
+  readonly ownerAnchored: boolean;
+  /**
+   * Custom functions (named as `customCallsIn` names them) whose own result decides whether a row
+   * passes: the call IS a top-level conjunct, bare or as `(select f(…))`. A call under NOT, IS, a
+   * comparison, COALESCE, CASE or EXISTS is not listed — `not is_member(x)` and `is_member(x) is not
+   * true` are satisfied by exactly the callers the helper rejects, so vouching for the helper says
+   * nothing about them. A trusted-function allowlist may only count a call listed here.
+   */
+  readonly gatingCalls: readonly string[];
+}
+
+// JWT claims an anonymous request DOES carry (the anon key's payload, plus registered claims): a
+// comparison on one of these is not an identity anchor.
+const ANON_JWT_CLAIMS: ReadonlySet<string> = new Set([
+  'iss',
+  'ref',
+  'iat',
+  'exp',
+  'aud',
+  'nbf',
+  'jti',
+  'kid',
+  'typ',
+  'alg',
+]);
+
+type OperandKind = 'identity' | 'role' | 'column' | 'literal';
+
+const TRAILING_CAST = /(?:\s*::\s*[a-z_][\w.]*(?:\s*\[\s*\])?)+$/;
+const FOLD_CALL = /^(?:lower|upper|trim|btrim)\s*\(([\s\S]*)\)$/;
+const SELECT_WRAPPED_AUTH =
+  /\(\s*select\s+(auth\.(?:uid|jwt|role)\(\s*\))(?:\s+as\s+[a-z_]\w*)?\s*\)/g;
+const AGGREGATE_OR_WINDOW =
+  /\b(?:count|sum|avg|min|max|array_agg|string_agg|json_agg|jsonb_agg|json_object_agg|jsonb_object_agg|bool_and|bool_or|every|bit_and|bit_or)\s*\(|\bover\s*\(|\bgroup\s+by\b|\bhaving\b/;
+
+/**
+ * Kind of a claim accessor: the `role` claim is role-valued, anon-carried claims are not anchors. The
+ * role read as jsonb (`->`, not `->>`) is NOT a role operand: it compares as JSON, so `'"anon"'` is
+ * anon's role although its text is not `'anon'` — no proof is attempted on it.
+ */
+function claimKind(key: string, chained: boolean, jsonb: boolean): OperandKind | undefined {
+  if (!chained && key === 'role') {
+    return jsonb ? undefined : 'role';
+  }
+  return ANON_JWT_CLAIMS.has(key) && !chained ? undefined : 'identity';
+}
+
+/** What an operand evaluates to for an anonymous caller's purposes (undefined = unknown → no proof). */
+function operandKind(raw: string): OperandKind | undefined {
+  let s = stripOuterParens(raw.trim()).replace(TRAILING_CAST, '');
+  const fold = FOLD_CALL.exec(s);
+  if (fold?.[1] !== undefined && matchingParen(s, s.indexOf('(')) === s.length - 1) {
+    s = stripOuterParens(fold[1]).replace(TRAILING_CAST, ''); // null-propagating case/space fold
+  }
+  s = stripOuterParens(s).replace(TRAILING_CAST, '');
+  if (/^auth\.uid\(\s*\)$/.test(s)) {
+    return 'identity';
+  }
+  const jwt = /^auth\.jwt\(\s*\)\s*(->>?)\s*'([^']*)'((?:\s*->>?\s*'[^']*')*)$/.exec(s);
+  if (jwt?.[2] !== undefined) {
+    return claimKind(jwt[2], (jwt[3] ?? '').length > 0, jwt[1] === '->');
+  }
+  const claim =
+    /^current_setting\(\s*'request\.jwt\.claim\.([a-z_]+)'\s*(?:,\s*(?:true|false)\s*)?\)$/.exec(s);
+  if (claim?.[1] !== undefined) {
+    return claimKind(claim[1], false, false);
+  }
+  const claims =
+    /^\(?\s*current_setting\(\s*'request\.jwt\.claims?'\s*(?:,\s*(?:true|false)\s*)?\)\s*::\s*jsonb?\s*\)?\s*(->>?)\s*'([^']*)'((?:\s*->>?\s*'[^']*')*)$/.exec(
+      s,
+    );
+  if (claims?.[2] !== undefined) {
+    return claimKind(claims[2], (claims[3] ?? '').length > 0, claims[1] === '->');
+  }
+  if (/^(?:auth\.role\(\s*\)|current_user|current_role)$/.test(s)) {
+    return 'role';
+  }
+  if (/^'(?:[^']|'')*'$/.test(s)) {
+    return 'literal';
+  }
+  if (
+    /^[a-z_][\w$]*(?:\.[a-z_][\w$]*){0,2}$/.test(s) &&
+    // Keywords that read as a bare word but are literals or session constants, never a row's column.
+    !/^(?:true|false|null|session_user|current_user|current_role|user|system_user|current_catalog|current_schema|current_date|current_time|current_timestamp|localtime|localtimestamp)$/.test(
+      s,
+    )
+  ) {
+    return 'column';
+  }
+  return undefined;
+}
+
+/** Index of the single depth-0 `=` comparison operator in `c`, or -1 (none, or more than one). */
+function soleEquals(c: string): number {
+  const masked = maskNonCode(c, { maskQuotedIdents: true });
+  let depth = 0;
+  let found = -1;
+  for (let i = 0; i < masked.length; i += 1) {
+    const ch = masked.charAt(i);
+    if (ch === '(') {
+      depth += 1;
+    } else if (ch === ')') {
+      depth -= 1;
+    } else if (ch === '=' && depth === 0) {
+      const prev = masked.charAt(i - 1);
+      const next = masked.charAt(i + 1);
+      if ('<>!=:'.includes(prev) || next === '=' || next === '>') {
+        return -1; // <=, >=, !=, ==, =>: not a plain equality
+      }
+      if (found !== -1) {
+        return -1;
+      }
+      found = i;
+    }
+  }
+  return found;
+}
+
+const isNullForAnon = (kind: OperandKind | undefined): boolean => kind === 'identity';
+
+/**
+ * True when `raw` is a literal naming a role OTHER than `anon` — and so a role gate on it is one anon
+ * fails. Read as PostgreSQL reads it: parentheses and casts stripped (`('anon'::text)` IS `'anon'`).
+ * Only a plain role name is accepted; anything else (`'anon '`, which a bpchar comparison equals to
+ * `anon`, a JSON-quoted `'"anon"'`, an escape string) is not a proof. Input is already lowercased.
+ */
+function isOtherRoleLiteral(raw: string): boolean {
+  const literal = /^'([a-z_][a-z0-9_$]*)'$/.exec(
+    stripOuterParens(stripOuterParens(raw.trim()).replace(TRAILING_CAST, '')),
+  );
+  return literal?.[1] !== undefined && literal[1] !== 'anon';
+}
+
+/** A single comparison an anonymous caller can never make true (see `DisjunctAnalysis.anonUnsat`). */
+function isAnchorAtom(c: string): boolean {
+  const atom = stripOuterParens(c);
+  const notNull = /^([\s\S]+?)\s+is\s+not\s+null$/.exec(atom);
+  if (notNull?.[1] !== undefined) {
+    return isNullForAnon(operandKind(notNull[1]));
+  }
+  const inIdx = findTopLevel(atom, /in\s*\(/);
+  if (inIdx > 0 && matchingParen(atom, atom.indexOf('(', inIdx)) === atom.length - 1) {
+    const left = operandKind(atom.slice(0, inIdx));
+    if (isNullForAnon(left)) {
+      return true; // NULL IN (…) is null/false
+    }
+    if (left === 'role') {
+      const list = atom.slice(atom.indexOf('(', inIdx) + 1, -1);
+      const items = splitTopLevel(list, ',');
+      return items.length > 0 && items.every(isOtherRoleLiteral);
+    }
+    return false;
+  }
+  const eq = soleEquals(atom);
+  if (eq === -1) {
+    return false;
+  }
+  const leftRaw = atom.slice(0, eq);
+  const rightRaw = atom.slice(eq + 1);
+  if (/^\s*any\s*\(/.test(rightRaw)) {
+    return isNullForAnon(operandKind(leftRaw)); // NULL = ANY(…) is null/false
+  }
+  const left = operandKind(leftRaw);
+  const right = operandKind(rightRaw);
+  if (left === undefined || right === undefined) {
+    return false;
+  }
+  if (isNullForAnon(left) || isNullForAnon(right)) {
+    return true;
+  }
+  if (left === 'role' && right === 'literal') {
+    return isOtherRoleLiteral(rightRaw);
+  }
+  if (right === 'role' && left === 'literal') {
+    return isOtherRoleLiteral(leftRaw);
+  }
+  return false;
+}
+
+/** `EXISTS (SELECT … WHERE <anchor> …)` / `x IN (SELECT …)` / `x = ANY (SELECT …)`, single level. */
+function isMembershipSubquery(c: string): boolean {
+  const atom = stripOuterParens(c);
+  let open = -1;
+  if (/^exists\s*\(/.test(atom)) {
+    open = atom.indexOf('(');
+  } else {
+    const inIdx = findTopLevel(atom, /in\s*\(\s*select\b/);
+    const anyIdx = findTopLevel(atom, /=\s*any\s*\(\s*select\b/);
+    const idx = inIdx > 0 ? inIdx : anyIdx;
+    if (idx <= 0 || operandKind(atom.slice(0, idx)) === undefined) {
+      return false;
+    }
+    open = atom.indexOf('(', idx);
+  }
+  if (open === -1 || matchingParen(atom, open) !== atom.length - 1) {
+    return false;
+  }
+  const inner = atom.slice(open + 1, -1).trim();
+  const code = maskNonCode(inner);
+  // Exactly one SELECT, no set operation, no outer join, no aggregate/window/grouping: an aggregate
+  // returns a row even when its WHERE matches nothing, which would make EXISTS true for anon.
+  if (
+    (code.match(/\bselect\b/g) ?? []).length !== 1 ||
+    /\b(?:union|intersect|except)\b/.test(code) ||
+    /\b(?:left|right|full)\s+(?:outer\s+)?join\b/.test(code) ||
+    AGGREGATE_OR_WINDOW.test(code)
+  ) {
+    return false;
+  }
+  const whereIdx = findTopLevel(inner, /where\b/);
+  if (whereIdx === -1) {
+    return false;
+  }
+  let cond = inner.slice(whereIdx + 'where'.length);
+  const tail = findTopLevel(
+    cond,
+    /(?:order\s+by|limit|offset|fetch|for\s+(?:update|share|no\s+key|key))\b/,
+  );
+  if (tail !== -1) {
+    cond = cond.slice(0, tail);
+  }
+  return conjunctsOf(cond)?.some(isAnchorAtom) ?? false;
+}
+
+/**
+ * The top-level AND-conjuncts of `expr`, or undefined when it is not a pure AND-chain: a top-level OR
+ * (`a and b or c` is `(a and b) or c` — AND binds tighter, so an anchor in `a` proves nothing about
+ * `c`), or a CASE/BETWEEN whose `and` is not a conjunction.
+ */
+function conjunctsOf(expr: string): string[] | undefined {
+  const body = stripOuterParens(expr);
+  if (/\bcase\b|\bbetween\b/i.test(maskNonCode(body)) || splitTopLevel(body, 'or').length > 1) {
+    return undefined;
+  }
+  return splitTopLevel(body, 'and');
+}
+
+/** Normalize for the anon proof: comments masked, quoted names normalized, literals KEPT. */
+function normalizeKeepingLiterals(expr: string): string {
+  return (
+    normalizeQuotedIdentifiers(maskNonCode(expr, { maskStrings: false }))
+      // A run holding a line break collapses to one: the result is scanned again, and `E'a'<newline>
+      // '\''` is ONE literal only while the newline is there (without it, `'\'` closes early).
+      .replace(/\s+/g, (run) => (/[\n\r]/.test(run) ? '\n' : ' '))
+      .trim()
+      .toLowerCase()
+      .replace(SELECT_WRAPPED_AUTH, '$1')
+  );
+}
+
+function anonUnsatisfiable(disjunct: string): boolean {
+  const conjuncts = conjunctsOf(normalizeKeepingLiterals(disjunct));
+  return conjuncts?.some((c) => isAnchorAtom(c) || isMembershipSubquery(c)) ?? false;
+}
+
+/**
+ * `identity = column` (either side), `identity IN (column, …)` or `identity = ANY (column)` — the one
+ * comparison that scopes rows to the caller (see `DisjunctAnalysis.ownerAnchored`). Unlike
+ * `isAnchorAtom` it rejects identity = identity, and any operand it cannot read as a plain column.
+ */
+function isOwnerAnchorAtom(c: string): boolean {
+  const atom = stripOuterParens(c);
+  const inIdx = findTopLevel(atom, /in\s*\(/);
+  if (inIdx > 0) {
+    const open = atom.indexOf('(', inIdx);
+    if (matchingParen(atom, open) !== atom.length - 1) {
+      return false;
+    }
+    const items = splitTopLevel(atom.slice(open + 1, -1), ',');
+    return (
+      operandKind(atom.slice(0, inIdx)) === 'identity' &&
+      items.every((item) => operandKind(item) === 'column')
+    );
+  }
+  const eq = soleEquals(atom);
+  if (eq === -1) {
+    return false;
+  }
+  const left = operandKind(atom.slice(0, eq));
+  const rightRaw = atom.slice(eq + 1).trim();
+  const any = /^any\s*\(/.exec(rightRaw);
+  if (any) {
+    const open = any[0].length - 1;
+    return (
+      matchingParen(rightRaw, open) === rightRaw.length - 1 &&
+      left === 'identity' &&
+      operandKind(rightRaw.slice(open + 1, -1)) === 'column'
+    );
+  }
+  const right = operandKind(rightRaw);
+  return (left === 'identity' && right === 'column') || (left === 'column' && right === 'identity');
+}
+
+function ownerAnchoredDisjunct(disjunct: string): boolean {
+  // Scalar-subquery wrappers first, as `classify` reads them: pg_dump's `( SELECT (auth.uid())::text AS
+  // uid)` is the call's value, and must anchor exactly as `auth.uid()::text` does.
+  const conjuncts = conjunctsOf(normalizeKeepingLiterals(unwrapScalarCalls(disjunct)));
+  return conjuncts?.some(isOwnerAnchorAtom) ?? false;
+}
+
+// `… AS <alias>` closing a scalar subquery, the alias bare or quoted.
+const ALIAS_SUFFIX = /\s+as\s+(?:"(?:[^"]|"")+"|[A-Za-z_\u0080-\uffff][\w$\u0080-\uffff]*)$/i;
+
+/** See {@link DisjunctAnalysis.gatingCalls}. */
+function gatingCallsOf(disjunct: string, resolution: CallResolution | undefined): string[] {
+  const out: string[] = [];
+  // Identifier quotes and case are KEPT here (unlike the anon proof's normalization): a gating call must
+  // carry the same identity `customCallsIn` reports, and `"Is_Member"` is not `is_member`.
+  const code = maskNonCode(disjunct).replace(/\s+/g, ' ').trim();
+  for (const conjunct of conjunctsOf(code) ?? []) {
+    // `(select f(x) [as a])`, its parentheses already stripped: a scalar subquery with no FROM returns
+    // exactly the call's value. Anything after the call (FROM, WHERE, …) fails the paren check below.
+    let s = stripOuterParens(conjunct);
+    const select = /^select\s+/i.exec(s);
+    if (select) {
+      s = s.slice(select[0].length);
+      const alias = ALIAS_SUFFIX.exec(s);
+      s = stripOuterParens(alias ? s.slice(0, alias.index) : s);
+    }
+    // The conjunct must START with the call and end with its closing parenthesis.
+    const call = callSites(s)[0];
+    if (
+      call !== undefined &&
+      call.start === 0 &&
+      matchingParen(s, call.open) === s.length - 1 &&
+      isCustomCall(call, resolution) &&
+      !out.includes(call.name)
+    ) {
+      out.push(call.name);
+    }
+  }
+  return out;
+}
+
+function isSimpleDisjunct(disjunct: string): boolean {
+  const n = maskNonCode(normalizeQuotedIdentifiers(maskNonCode(disjunct, { maskStrings: false })))
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+  const withoutNotNull = n.replace(/\bis\s+not\s+null\b/g, ' ');
+  return !(
+    /\bor\b/.test(n) ||
+    /\bcase\b/.test(n) ||
+    /\bnot\b/.test(withoutNotNull) ||
+    /<>|!=/.test(n) ||
+    /\bis\s+(?:not\s+)?(?:distinct|true|false|unknown)\b/.test(n) ||
+    /\b(?:coalesce|nullif|greatest|least|concat)\s*\(/.test(n)
+  );
+}
+
+/**
+ * Split a predicate into its top-level OR-branches and analyze each for the policy diff. Returns
+ * undefined when the predicate cannot be analyzed (over-length REL-01 guard, malformed parentheses) —
+ * the caller must treat that as unverifiable, never as safe. `resolution` as in {@link customCallsIn}.
+ */
+export function analyzeForDiff(
+  expr: string,
+  resolution?: CallResolution,
+): readonly DisjunctAnalysis[] | undefined {
+  if (expr.length > MAX_CLASSIFY_LEN) {
+    return undefined;
+  }
+  const disjuncts = splitTopLevel(stripOuterParens(expr), 'or');
+  if (disjuncts.some((d) => d.length === 0)) {
+    return undefined;
+  }
+  return disjuncts.map((d) => ({
+    expr: d,
+    cls: classify(d, true, resolution),
+    simple: isSimpleDisjunct(d),
+    anonUnsat: anonUnsatisfiable(d),
+    ownerAnchored: ownerAnchoredDisjunct(d),
+    gatingCalls: gatingCallsOf(d, resolution),
+  }));
 }

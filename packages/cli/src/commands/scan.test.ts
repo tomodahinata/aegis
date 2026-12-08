@@ -1,8 +1,10 @@
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fingerprintFinding, type ScanResult } from '@aegiskit/scanner';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EXIT } from '../exit';
+import { VERSION } from '../version';
 import { runScan, type ScanArgs } from './scan';
 
 // A route that reads the session cookie and mutates without CSRF protection — the scanner flags it,
@@ -115,5 +117,28 @@ describe('runScan baselines', () => {
     run({ ...baseArgs(root), baseline, updateBaseline: true });
     expect(existsSync(baseline)).toBe(true);
     expect(run({ ...baseArgs(root), baseline }).code).toBe(EXIT.CLEAN);
+  });
+});
+
+describe('runScan machine output contract', () => {
+  it('recomputes the summary after baseline muting (counts match the reported findings)', () => {
+    const root = tmpProject({ 'route.ts': VULN_ROUTE });
+    run({ ...baseArgs(root), updateBaseline: true });
+    const doc = JSON.parse(run({ ...baseArgs(root), format: 'json' }).out) as ScanResult;
+    expect(doc.findings).toEqual([]);
+    expect(Object.values(doc.summary).reduce((a, b) => a + b, 0)).toBe(0);
+  });
+
+  it('adds the shared fingerprint and tool version to JSON findings', () => {
+    const root = tmpProject({ 'route.ts': VULN_ROUTE });
+    const doc = JSON.parse(run({ ...baseArgs(root), format: 'json' }).out) as ScanResult & {
+      tool: { version: string };
+      findings: Array<ScanResult['findings'][number] & { fingerprint: string }>;
+    };
+    expect(doc.tool.version).toBe(VERSION);
+    expect(doc.findings.length).toBeGreaterThan(0);
+    for (const f of doc.findings) {
+      expect(f.fingerprint).toBe(fingerprintFinding(f, root));
+    }
   });
 });

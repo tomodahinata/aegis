@@ -1,0 +1,40 @@
+{
+  "name": "@aegiskit/net-safety",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Shared, runtime-agnostic network-safety core for Aegis — fail-closed scope confinement, remote-consent gating, request budget/rate limiting, the single gated HTTP client, secret redaction, and the Identity seam.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "development": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "fast-check": "catalog:",
+    "tsup": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "author": "tomodahinata",
+  "homepage": "https://github.com/tomodahinata/aegis/tree/main/packages/net-safety#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tomodahinata/aegis.git",
+    "directory": "packages/net-safety"
+  },
+  "bugs": "https://github.com/tomodahinata/aegis/issues"
+}

@@ -1,7 +1,7 @@
 {
   "name": "@aegiskit/cli",
   "version": "0.3.0",
-  "description": "The Aegis CLI — scan, init, doctor, and CI integration with an accessible, low-false-positive report.",
+  "description": "Supabase RLS & Next.js authorization checks for pull requests — static, in CI, no DB credentials. The Aegis CLI and entry point: scan, diff, ci.",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -37,19 +37,21 @@
     "vitest": "catalog:"
   },
   "engines": {
-    "node": ">=24.0.0"
+    "node": ">=22.0.0"
   },
   "keywords": [
-    "security",
-    "cli",
-    "sast",
-    "dast",
-    "sarif",
-    "nextjs",
     "supabase",
+    "rls",
+    "row-level-security",
+    "nextjs",
+    "authorization",
+    "idor",
+    "sast",
+    "sarif",
+    "security",
+    "github-action",
     "ci",
-    "appsec",
-    "scanner"
+    "cli"
   ],
   "author": "tomodahinata",
   "homepage": "https://github.com/tomodahinata/aegis/tree/main/packages/cli#readme",

@@ -2,6 +2,8 @@
 
 **Dynamic application security testing for Aegis** — send safe, bounded, **non-destructive** HTTP probes to a **running app you own**, confirm a subset of vulnerabilities at runtime, and **correlate** them with `@aegiskit/scanner`'s static findings.
 
+> New to Aegis? Start with the CLI: `npx @aegiskit/cli scan` (and `npx @aegiskit/cli diff --base origin/main` for Supabase RLS access changes) — see [`@aegiskit/cli`](https://github.com/tomodahinata/aegis/tree/main/packages/cli#readme).
+
 ```bash
 # Probe a running localhost app (passive, non-destructive — the safe default).
 aegis probe http://localhost:3000

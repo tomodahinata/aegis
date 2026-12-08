@@ -8,10 +8,11 @@
  * suggested policy is advisory (the agent/human applies it, so Aegis never silently rewrites your SQL).
  */
 
-import { resolve } from 'node:path';
+import { homedir } from 'node:os';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { explainPolicyDiff } from './diff-service';
+import { checkScanSize, confine, DEFAULT_MAX_SCAN_FILES, resolveAllowedRoots } from './paths';
 import {
   DEFAULT_SCAN_LIMIT,
   explainFinding,
@@ -20,12 +21,37 @@ import {
   type ScanSummary,
   scanAndSummarize,
 } from './scan-service';
+import { VERSION } from './version';
+
+/** Package identity reported to the MCP client; the version comes from package.json at build time. */
+export const SERVER_INFO = { name: 'aegis', title: 'Aegis', version: VERSION } as const;
 
 /**
- * Package identity reported to the MCP client. NOTE: `version` is a hand-maintained literal — nothing in
- * the build syncs it to package.json, so bump it here whenever package.json's version changes.
+ * Every tool only reads (files, git objects, and the git index — the core.fsmonitor and clean-filter
+ * commands a repository config can name never run), is deterministic for a given tree, and touches nothing
+ * outside the allowed roots and their repository — advertised so clients can auto-approve. One exception,
+ * stated in the tool description: in a partial clone, git may fetch a missing SQL blob through the
+ * repository's own remote settings, which can themselves name a command.
  */
-export const SERVER_INFO = { name: 'aegis', version: '0.0.0' } as const;
+const READ_ONLY = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+} as const;
+
+/** Cap on `explain_policy_diff` output: it lands in the agent's context window. */
+export const MAX_DIFF_CHARS = 20_000;
+
+export interface AegisMcpServerOptions {
+  /**
+   * Directories the tools may read in addition to the server's working directory (the user's explicit
+   * grant — `aegis-mcp --allow-root <dir>`). Paths outside every allowed root are refused.
+   */
+  readonly allowedRoots?: readonly string[];
+  /** Refuse to scan a directory with more scannable files than this (default 10,000). */
+  readonly maxScanFiles?: number;
+}
 
 function textResult(
   text: string,
@@ -48,13 +74,23 @@ function toolFailure(tool: string, cwd: string, error: unknown): ReturnType<type
   return textResult(`Aegis ${tool} failed: ${message}`, true);
 }
 
+/** What the scan did not analyze, in band — so a short or clean summary never reads as full coverage. */
+function coverageNote(summary: ScanSummary): string {
+  const skipped = summary.unreadableDirectories;
+  if (skipped.length === 0) {
+    return '';
+  }
+  const one = skipped.length === 1;
+  return `\n${skipped.length} director${one ? 'y' : 'ies'} could not be read and ${one ? 'was' : 'were'} NOT analyzed: ${skipped.join(', ')}.`;
+}
+
 function formatSummary(summary: ScanSummary): string {
   const { counts } = summary;
   const header =
     `Aegis scanned ${summary.scannedFiles} files — ${summary.total} finding${summary.total === 1 ? '' : 's'} ` +
     `(BLOCKER ${counts.BLOCKER}, HIGH ${counts.HIGH}, MEDIUM ${counts.MEDIUM}, LOW ${counts.LOW}, INFO ${counts.INFO}).`;
   if (summary.total === 0) {
-    return `${header}\nNo findings. (Absence of Aegis-detectable gaps — not proof the app is secure.)`;
+    return `${header}\nNo findings. (Absence of Aegis-detectable gaps — not a guarantee that the app is secure.)${coverageNote(summary)}`;
   }
   const rows = summary.findings.map(
     (f, i) =>
@@ -64,7 +100,7 @@ function formatSummary(summary: ScanSummary): string {
   const note = summary.truncated
     ? `\n(Showing the top ${summary.findings.length} of ${summary.total}. Raise \`limit\` to see more.)`
     : '';
-  return `${header}\n\n${rows.join('\n')}\n${note}\nCall explain_finding with a fingerprint for the full explanation and a suggested fix.`;
+  return `${header}\n\n${rows.join('\n')}\n${note}${coverageNote(summary)}\nCall explain_finding with a fingerprint for the full explanation and a suggested fix.`;
 }
 
 function formatDetail(detail: FindingDetail): string {
@@ -96,7 +132,28 @@ function formatDetail(detail: FindingDetail): string {
  * Build the Aegis MCP server with its tools registered. Exported (not just run) so tests can connect an
  * in-memory client and exercise the tool handlers without a real stdio transport.
  */
-export function createAegisMcpServer(): McpServer {
+export function createAegisMcpServer(options: AegisMcpServerOptions = {}): McpServer {
+  const roots = resolveAllowedRoots({
+    cwd: process.cwd(),
+    home: homedir(),
+    explicit: options.allowedRoots ?? [],
+    log: (message) => process.stderr.write(`aegis-mcp: ${message}\n`),
+  });
+  const maxScanFiles = options.maxScanFiles ?? DEFAULT_MAX_SCAN_FILES;
+
+  /**
+   * Confine `requested`, then refuse an empty or oversized scan target — before any scan runs. Throws on
+   * an unreadable root or Supabase SQL directory; callers run it inside their `try`.
+   */
+  const scanTarget = (requested: string | undefined) => {
+    const confined = confine(requested, roots);
+    if (!confined.ok) {
+      return confined;
+    }
+    const problem = checkScanSize(confined.path, requested ?? '.', maxScanFiles);
+    return problem === undefined ? confined : ({ ok: false, error: problem } as const);
+  };
+
   const server = new McpServer(SERVER_INFO);
 
   server.registerTool(
@@ -111,7 +168,9 @@ export function createAegisMcpServer(): McpServer {
         path: z
           .string()
           .optional()
-          .describe('Project root to scan. Defaults to the server working directory.'),
+          .describe(
+            'Project directory to scan (must be inside the directories the server was started with). Defaults to the server working directory.',
+          ),
         limit: z
           .number()
           .int()
@@ -122,13 +181,19 @@ export function createAegisMcpServer(): McpServer {
             `Max findings to return, highest severity first (default ${DEFAULT_SCAN_LIMIT}).`,
           ),
       },
+      annotations: READ_ONLY,
     },
     (args) => {
-      const cwd = resolve(args.path ?? process.cwd());
       try {
-        return textResult(formatSummary(scanAndSummarize(cwd, args.limit)));
+        const target = scanTarget(args.path);
+        if (!target.ok) {
+          return textResult(target.error, true);
+        }
+        return textResult(
+          formatSummary(scanAndSummarize(target.path, args.limit, { confineTo: roots })),
+        );
       } catch (error) {
-        return toolFailure('scan_project', cwd, error);
+        return toolFailure('scan_project', args.path ?? '.', error);
       }
     },
   );
@@ -145,22 +210,28 @@ export function createAegisMcpServer(): McpServer {
         path: z
           .string()
           .optional()
-          .describe('Project root that was scanned. Defaults to the server working directory.'),
+          .describe(
+            'Project directory that was scanned. Defaults to the server working directory.',
+          ),
       },
+      annotations: READ_ONLY,
     },
     (args) => {
-      const cwd = resolve(args.path ?? process.cwd());
       try {
-        const detail = explainFinding(cwd, args.fingerprint);
+        const target = scanTarget(args.path);
+        if (!target.ok) {
+          return textResult(target.error, true);
+        }
+        const detail = explainFinding(target.path, args.fingerprint, { confineTo: roots });
         if (detail === undefined) {
           return textResult(
-            `No finding with fingerprint ${args.fingerprint} in ${cwd}. Re-run scan_project — the code may have changed.`,
+            `No finding with fingerprint ${args.fingerprint} in ${target.path}. Re-run scan_project — the code may have changed.`,
             true,
           );
         }
         return textResult(formatDetail(detail));
       } catch (error) {
-        return toolFailure('explain_finding', cwd, error);
+        return toolFailure('explain_finding', args.path ?? '.', error);
       }
     },
   );
@@ -174,13 +245,17 @@ export function createAegisMcpServer(): McpServer {
         'grants) between a git base ref and the working tree: who can newly read or write what. ' +
         'Verdicts are fail-closed (anything unverifiable is REQUIRES REVIEW, never silence) — cite ' +
         'this instead of guessing what a migration does. It reasons about the SHAPE of repo-managed ' +
-        'SQL only and never claims a migration is "safe". Read-only (git rev-parse/ls-tree/show).',
+        'SQL only and never claims a migration is "safe". Read-only: reads git objects and the index, ' +
+        'and never runs the core.fsmonitor or clean-filter commands a repository config can name. In a ' +
+        "partial clone, git may fetch a missing object with the repository's own remote settings.",
       inputSchema: {
         base: z.string().describe('Git ref to compare FROM (e.g. "origin/main", "main", a SHA).'),
         path: z
           .string()
           .optional()
-          .describe('Project root (a git worktree). Defaults to the server working directory.'),
+          .describe(
+            'Project directory (a git worktree, inside the allowed roots). Defaults to the server working directory.',
+          ),
         trustedFunctions: z
           .array(z.string())
           .optional()
@@ -189,14 +264,25 @@ export function createAegisMcpServer(): McpServer {
               'their policies participate as delegated checks instead of forcing review.',
           ),
       },
+      annotations: READ_ONLY,
     },
     (args) => {
-      const cwd = resolve(args.path ?? process.cwd());
+      // Confinement only. An empty working tree is a legitimate head (every migration removed), so the
+      // empty half of the scan-size check does not apply; neither does its file cap, which counts TS/JS
+      // the diff never reads. The diff reads only Supabase SQL, and every blob at the base ref through
+      // ONE git process, so a long migration history costs one spawn rather than one per file.
+      const target = confine(args.path, roots);
+      if (!target.ok) {
+        return textResult(target.error, true);
+      }
       try {
-        const result = explainPolicyDiff(cwd, args.base, args.trustedFunctions ?? []);
+        const result = explainPolicyDiff(target.path, args.base, {
+          trustedFunctions: args.trustedFunctions ?? [],
+          maxChars: MAX_DIFF_CHARS,
+        });
         return textResult(result.markdown);
       } catch (error) {
-        return toolFailure('explain_policy_diff', cwd, error);
+        return toolFailure('explain_policy_diff', target.path, error);
       }
     },
   );

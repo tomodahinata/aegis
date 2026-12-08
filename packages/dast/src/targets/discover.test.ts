@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -26,6 +26,14 @@ describe('discoverRoutes', () => {
     expect(users?.url).toBe('http://localhost:3000/api/users/1');
     expect([...(users?.methods ?? [])].sort()).toEqual(['GET', 'POST']);
     expect(targets.map((t) => t.path).sort()).toContain('/api/health');
+  });
+
+  // /dev/null stands in for a FIFO or /dev/stdin, whose read never ends.
+  it.skipIf(process.platform === 'win32')('skips a route file that links to a special file', () => {
+    mkdirSync(join(root, 'app/api/special'));
+    symlinkSync('/dev/null', join(root, 'app/api/special/route.ts'));
+    const paths = discoverRoutes(root, 'http://localhost:3000').map((t) => t.path);
+    expect(paths.sort()).toEqual(['/api/health', '/api/users/[id]']);
   });
 });
 

@@ -299,12 +299,23 @@ const CASES: readonly Golden[] = [
     expect: [{ kind: 'requires-review' }],
   },
   {
-    name: 'partial REVOKE (privilege state not modeled → review, grant retained)',
+    // B9: privilege sets are modeled, so a partial REVOKE is exactly the narrowing it is (it used to
+    // be a blanket review because the model only tracked grant presence).
+    name: 'partial REVOKE (privilege sets modeled → the revoked privilege is a narrowing)',
     base: `create table public.stats (id uuid);
            grant select, update on public.stats to authenticated;`,
     head: `create table public.stats (id uuid);
            grant select, update on public.stats to authenticated;
            revoke update on public.stats from authenticated;`,
+    expect: [{ kind: 'narrowing', severity: 'notice', table: 'stats' }],
+  },
+  {
+    name: 'unreadable REVOKE on a table (grammar fails → fail-closed review, grant retained)',
+    base: `create table public.stats (id uuid);
+           grant select, update on public.stats to authenticated;`,
+    head: `create table public.stats (id uuid);
+           grant select, update on public.stats to authenticated;
+           revoke frobnicate on public.stats from authenticated;`,
     expect: [{ kind: 'requires-review' }],
   },
   {

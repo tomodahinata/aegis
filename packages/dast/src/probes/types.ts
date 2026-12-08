@@ -5,9 +5,13 @@
  * so it can neither widen scope nor exceed the budget.
  */
 
+import type { HttpClient, IdentityConfig } from '@aegiskit/net-safety';
 import type { Confidence, HttpExchange, Severity } from '@aegiskit/scanner';
 import type { CanaryRegistry } from '../canary/server';
-import type { HttpClient } from '../http/client';
+
+// The authenticated-principal seam now lives in @aegiskit/net-safety so a captured session
+// (@aegiskit/capture) and a probe identity are the same type. Re-exported here for dast's importers.
+export type { Identity, IdentityAuth, IdentityConfig } from '@aegiskit/net-safety';
 
 /** A probe's maximum side effect. `passive`: read-only/idempotent. `active`: may send non-GET/auth probes. */
 export type BlastRadius = 'passive' | 'active';
@@ -49,25 +53,6 @@ export interface DynamicFinding {
   /** Stable detection descriptor (NOT the random marker/token), for fingerprint stability. */
   readonly evidence: string;
   readonly target: HttpExchange;
-}
-
-export type IdentityAuth =
-  | { readonly kind: 'cookie'; readonly cookie: string }
-  | { readonly kind: 'bearer'; readonly token: string }
-  | { readonly kind: 'header'; readonly name: string; readonly value: string };
-
-export interface Identity {
-  readonly label: string;
-  readonly auth: IdentityAuth;
-  /** Object URLs (paths) this identity legitimately owns — IDOR probe targets. */
-  readonly ownsObjectAt?: readonly string[];
-}
-
-export interface IdentityConfig {
-  /** ≥2 distinct principals for IDOR; ≥1 for auth-required. */
-  readonly identities: readonly Identity[];
-  /** Route patterns that SHOULD require authentication (operator-marked). */
-  readonly protectedPaths?: readonly string[];
 }
 
 export interface ProbeContext {

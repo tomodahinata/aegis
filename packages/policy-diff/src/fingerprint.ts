@@ -1,3 +1,5 @@
+import type { SqlLocation } from '@aegiskit/scanner';
+
 /**
  * FNV-1a 64-bit over a delta's stable identity — used for dedup and sticky-comment identity across
  * re-pushes/re-runs. NOT a security primitive: collision-resistance is irrelevant here, only that
@@ -13,3 +15,7 @@ export function fingerprint(parts: readonly (string | number)[]): string {
   }
   return h.toString(16).padStart(16, '0');
 }
+
+/** The place of a statement. The two sides spell its file differently (`<ref>:` prefix, relative path). */
+export const placeOf = (loc: SqlLocation): string =>
+  `${loc.file.split(/[\\/:]/).pop()}\x00${loc.line}\x00${loc.column}`;

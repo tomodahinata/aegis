@@ -1,9 +1,9 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { OWNERSHIP_COLUMNS } from '../ownership-columns';
-import type { PolicyCommand } from './model';
+import { buildRlsModel, type PolicyCommand } from './model';
 import { suggestOwnerScopedPolicy } from './policy-suggestion';
-import { classifyPredicate, extractClauseBody } from './predicate';
+import { classifyPredicate } from './predicate';
 
 const COMMANDS: readonly PolicyCommand[] = ['all', 'select', 'insert', 'update', 'delete'];
 
@@ -55,8 +55,10 @@ describe('suggestOwnerScopedPolicy', () => {
         fc.stringMatching(/^[a-z][a-z0-9_]{0,30}$/),
         (ownershipColumn, command, table) => {
           const sql = suggestOwnerScopedPolicy({ table, ownershipColumn, command });
-          const using = extractClauseBody(sql, 'using');
-          const check = extractClauseBody(sql, 'with check');
+          const policy = buildRlsModel([{ path: 'x.sql', text: sql }]).policies[0];
+          expect(policy).toBeDefined();
+          const using = policy?.usingExpr;
+          const check = policy?.checkExpr;
           // At least one clause is always present.
           expect(using !== undefined || check !== undefined).toBe(true);
           for (const clause of [using, check]) {

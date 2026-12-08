@@ -1,63 +1,13 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import {
+  analyzeForDiff,
   classifyPredicate,
+  customCallsIn,
   effectivePolicyClass,
-  extractClauseBody,
   isAuthenticatedOnlyGap,
   type PredicateClass,
 } from './predicate';
-
-describe('extractClauseBody', () => {
-  it('extracts a simple USING body', () => {
-    expect(
-      extractClauseBody('create policy p on t for select using (auth.uid() = user_id)', 'using'),
-    ).toBe('auth.uid() = user_id');
-  });
-
-  it('extracts WITH CHECK independently of USING', () => {
-    const stmt = 'create policy p on t for all using (auth.uid() = a) with check (auth.uid() = b)';
-    expect(extractClauseBody(stmt, 'using')).toBe('auth.uid() = a');
-    expect(extractClauseBody(stmt, 'with check')).toBe('auth.uid() = b');
-  });
-
-  it('handles nested parentheses', () => {
-    expect(
-      extractClauseBody('create policy p on t for select using ((a or b) and c)', 'using'),
-    ).toBe('(a or b) and c');
-  });
-
-  it('does not let a ) inside a string literal close the clause', () => {
-    expect(extractClauseBody("create policy p on t for select using (name <> ')')", 'using')).toBe(
-      "name <> ')'",
-    );
-  });
-
-  it('does not let a ( inside a trailing line comment break the scan', () => {
-    expect(
-      extractClauseBody(
-        'create policy p on t for select using (auth.uid() = user_id) -- a (note',
-        'using',
-      ),
-    ).toBe('auth.uid() = user_id');
-  });
-
-  it('returns undefined when the keyword is absent', () => {
-    expect(extractClauseBody('create policy p on t for insert', 'using')).toBeUndefined();
-  });
-
-  it('returns undefined for an unbalanced clause (fail secure)', () => {
-    expect(
-      extractClauseBody('create policy p on t for select using (auth.uid() = user_id', 'using'),
-    ).toBeUndefined();
-  });
-
-  it('ignores the word "using" inside a string literal', () => {
-    expect(
-      extractClauseBody("create policy p on t for select using (note = 'using (x)')", 'using'),
-    ).toBe("note = 'using (x)'");
-  });
-});
 
 describe('classifyPredicate', () => {
   const cases: ReadonlyArray<readonly [string | undefined, PredicateClass]> = [
@@ -300,13 +250,13 @@ describe('classifyPredicate', () => {
   describe('REL-01 — bounded cost on adversarial-length input', () => {
     it('classifies a ~200k-char predicate well under budget (no O(n²) blowup)', () => {
       const huge = `auth.uid() = user_id and ${'a'.repeat(200_000)}`;
-      const start = performance.now();
+      const start = process.cpuUsage().user / 1000;
       const cls = classifyPredicate(huge);
-      const elapsed = performance.now() - start;
+      const elapsed = process.cpuUsage().user / 1000 - start;
       // Past the cap the predicate is suppressed (fail-secure), not classified by the bounded regexes.
       // This `unknown` assertion is the actual DoS guarantee and is unaffected by instrumentation.
       expect(cls).toBe('unknown');
-      // The wall-clock smoke-check stays strict normally but tolerates v8 coverage overhead; even the
+      // The CPU-time smoke-check stays strict normally but tolerates v8 coverage overhead; even the
       // relaxed ceiling is orders of magnitude below the seconds an O(n²) regression would cost here.
       const budgetMs = process.env['VITEST_COVERAGE'] === '1' ? 2000 : 150;
       expect(elapsed).toBeLessThan(budgetMs);
@@ -318,9 +268,9 @@ describe('classifyPredicate', () => {
       // The raw-length cap now gates BEFORE masking (and the literals use the unrolled-loop form), so a
       // crafted `USING(…)` body is suppressed fail-secure in microseconds instead of hanging the scanner.
       const evil = `auth.jwt() ->> '${"''".repeat(60_000)}'`;
-      const start = performance.now();
+      const start = process.cpuUsage().user / 1000;
       const cls = classifyPredicate(evil);
-      const elapsed = performance.now() - start;
+      const elapsed = process.cpuUsage().user / 1000 - start;
       expect(cls).toBe('unknown');
       const budgetMs = process.env['VITEST_COVERAGE'] === '1' ? 2000 : 150;
       expect(elapsed).toBeLessThan(budgetMs);
@@ -341,6 +291,116 @@ describe('classifyPredicate', () => {
     it('still classifies a normal-length authenticated-only predicate (cap does not over-suppress)', () => {
       expect(classifyPredicate('auth.uid() is not null')).toBe('authenticated-only');
     });
+  });
+});
+
+// pg_dump / `supabase db dump` print Supabase's `(select auth.uid())` idiom as a scalar subquery with a
+// QUOTED alias. That form once lost its role literal and fell to `unknown` — 26 `rls/anon-writable` false
+// positives on one real baseline dump. A wrapped call must classify exactly as the call does.
+describe('classifyPredicate — scalar-subquery wrappers read as the call they wrap', () => {
+  const pgDump: readonly (readonly [string, PredicateClass])[] = [
+    [`(( SELECT "auth"."role"() AS "role") = 'service_role'::"text")`, 'role-delegated'],
+    [`(( SELECT "auth"."role"() AS "role") = 'authenticated'::"text")`, 'authenticated-only'],
+    [`(( SELECT "auth"."uid"() AS "uid") = "user_id")`, 'owner-bound'],
+    [`("user_id" = ( SELECT "auth"."uid"() AS "uid"))`, 'owner-bound'],
+    [`(( SELECT ("auth"."uid"())::"text" AS "uid") = ("user_id")::"text")`, 'owner-bound'],
+    [`(( SELECT "auth"."uid"() AS "uid") IS NOT NULL)`, 'authenticated-only'],
+    [
+      `((( SELECT "auth"."jwt"() AS "jwt") ->> 'role'::"text") = 'admin'::"text")`,
+      'role-delegated',
+    ],
+  ];
+  for (const [expr, expected] of pgDump) {
+    it(`classifies the pg_dump form ${JSON.stringify(expr)} as ${expected}`, () => {
+      expect(classifyPredicate(expr)).toBe(expected);
+    });
+  }
+
+  it('matches the unwrapped call for each pg_dump form', () => {
+    expect(
+      classifyPredicate(`(( SELECT "auth"."role"() AS "role") = 'service_role'::"text")`),
+    ).toBe(classifyPredicate(`("auth"."role"() = 'service_role'::"text")`));
+    expect(classifyPredicate(`(( SELECT "auth"."uid"() AS "uid") = "user_id")`)).toBe(
+      classifyPredicate(`("auth"."uid"() = "user_id")`),
+    );
+    expect(
+      classifyPredicate(
+        `((( SELECT "auth"."jwt"() AS "jwt") ->> 'role'::"text") = 'admin'::"text")`,
+      ),
+    ).toBe(classifyPredicate(`(("auth"."jwt"() ->> 'role'::"text") = 'admin'::"text")`));
+    // Exactly like the call — including where the call form itself is read conservatively: a cast on the
+    // claim KEY (`'sub'::text`) is not an owner binding the classifier knows, wrapped or not.
+    const sub = `((( SELECT "auth"."jwt"() AS "jwt") ->> 'sub'::"text") = ("user_id")::"text")`;
+    expect(classifyPredicate(sub)).toBe(
+      classifyPredicate(`(("auth"."jwt"() ->> 'sub'::"text") = ("user_id")::"text")`),
+    );
+  });
+
+  it('leaves a wrapper spelled inside a string literal or a comment alone', () => {
+    expect(
+      classifyPredicate(`note = '( SELECT "auth"."role"() AS "role") = ''service_role'''`),
+    ).toBe('unknown');
+    expect(
+      classifyPredicate(`status = 'x' /* ( SELECT "auth"."uid"() AS "uid") IS NOT NULL */`),
+    ).toBe('unknown');
+  });
+
+  it('does not unwrap a subquery that is more than a call (FROM, arguments)', () => {
+    // A membership subquery stays role-delegated; a call with arguments stays function-delegated.
+    expect(
+      classifyPredicate('org_id in ( SELECT "m"."org_id" FROM "members" "m" WHERE "m"."uid" = 1)'),
+    ).toBe('role-delegated');
+    expect(classifyPredicate('( SELECT "private"."is_member"("org_id") AS "ok")')).toBe(
+      'function-delegated',
+    );
+  });
+
+  it('stays linear on a pathological almost-wrapper (REL-01)', () => {
+    const evil = `( select auth.uid() ${' '.repeat(7_000)}x`;
+    const start = process.cpuUsage().user / 1000;
+    expect(classifyPredicate(evil)).toBe('unknown');
+    const budgetMs = process.env['VITEST_COVERAGE'] === '1' ? 2000 : 150;
+    expect(process.cpuUsage().user / 1000 - start).toBeLessThan(budgetMs);
+  });
+
+  it('wrapping a call in (SELECT f() AS x) never changes the class (property)', () => {
+    const call = fc
+      .tuple(
+        fc.constantFrom(
+          'auth.uid()',
+          '"auth"."uid"()',
+          'auth.role()',
+          '"auth"."role"()',
+          'auth.jwt()',
+          '"auth"."jwt"()',
+          'public.is_admin()',
+          'is_admin()',
+          'now()',
+        ),
+        fc.constantFrom('', '::text', '::"text"', '::uuid'),
+      )
+      .map(([fn, cast]) => `${fn}${cast}`);
+    const alias = fc.constantFrom('', ' AS x', ' AS "uid"', ' as role', ' AS "role"');
+    const context = fc.constantFrom(
+      (h: string) => `${h} = user_id`,
+      (h: string) => `(${h} = "user_id")`,
+      (h: string) => `user_id = ${h}`,
+      (h: string) => `${h} is not null`,
+      (h: string) => `(${h} = 'service_role'::"text")`,
+      (h: string) => `${h} = 'authenticated'`,
+      (h: string) => `(${h} ->> 'role') = 'admin'`,
+      (h: string) => `${h} ->> 'sub' = user_id`,
+      (h: string) => `${h} in (owner_id, member_id)`,
+      (h: string) => `status = 'published' and ${h} is not null`,
+      (h: string) => `${h} = 'service_role' or is_public`,
+      (h: string) => `exists (select 1 from members m where m.user_id = ${h})`,
+    );
+    fc.assert(
+      fc.property(call, alias, context, fc.boolean(), (h, as, ctx, upper) => {
+        const select = upper ? 'SELECT' : 'select';
+        expect(classifyPredicate(ctx(`( ${select} ${h}${as})`))).toBe(classifyPredicate(ctx(h)));
+      }),
+    );
   });
 });
 
@@ -445,5 +505,553 @@ describe('isAuthenticatedOnlyGap', () => {
         false,
       );
     }
+  });
+});
+
+describe('analyzeForDiff — disjunct split and the anonymous-caller proof (B5/B6/B17/B23)', () => {
+  const one = (expr: string) => {
+    const parts = analyzeForDiff(expr);
+    expect(parts).toHaveLength(1);
+    return parts?.[0];
+  };
+
+  it('B6: splits top-level OR so `owner OR true` is not judged by its first branch', () => {
+    const parts = analyzeForDiff('(auth.uid() = user_id or true)');
+    expect(parts?.map((d) => d.cls)).toEqual(['owner-bound', 'unconditional']);
+  });
+
+  it('PROVES anon-unsatisfiable identity anchors', () => {
+    for (const expr of [
+      'auth.uid() = user_id',
+      '(select auth.uid()) = user_id',
+      'auth.uid() is not null',
+      "auth.role() = 'authenticated'",
+      "(auth.jwt() ->> 'sub') = owner_id",
+      "status = 'active' and auth.uid() = user_id",
+      'exists (select 1 from members m where m.project_id = t.project_id and m.user_id = auth.uid())',
+      'project_id in (select project_id from members where user_id = auth.uid())',
+    ]) {
+      expect(one(expr)?.anonUnsat, expr).toBe(true);
+    }
+  });
+
+  it('B5/B17: never claims anon is excluded without a proof', () => {
+    for (const expr of [
+      "auth.role() = 'anon'",
+      "(auth.jwt() ->> 'tenant') is null",
+      "(current_setting('request.headers', true)::json ->> 'x-api-key') = 'k'",
+      'exists (select 1 from projects p where p.id = t.project_id and p.is_public)',
+      '(select count(*) from blocks b where b.user_id = auth.uid()) = 0',
+      'not (auth.uid() = user_id)',
+      'auth.uid() <> user_id',
+      'case when auth.uid() = user_id then true else true end',
+      "(auth.jwt() ->> 'role') = 'anon'",
+      'auth.uid() is distinct from user_id',
+    ]) {
+      expect(one(expr)?.anonUnsat, expr).toBe(false);
+    }
+  });
+
+  it('F1: a membership subquery whose WHERE ORs past the anchor is not a proof (AND binds tighter)', () => {
+    for (const expr of [
+      // `owner = uid AND id = pid OR is_public` is `(owner AND id) OR is_public`: anon reads public rows.
+      'exists (select 1 from public.projects pr where pr.owner_id = auth.uid() and pr.id = t.project_id or pr.is_public)',
+      'project_id in (select p.id from projects p where p.owner_id = auth.uid() and p.active or p.is_public)',
+      'project_id = any (select p.id from projects p where p.owner_id = auth.uid() or true)',
+      // CASE / BETWEEN carry an `and` that is not a conjunction.
+      'exists (select 1 from x where case when x.a and x.owner_id = auth.uid() then false else true end)',
+      'exists (select 1 from x where x.n between 1 and 2 and x.owner_id = auth.uid())',
+    ]) {
+      expect(one(expr)?.anonUnsat, expr).toBe(false);
+    }
+    // Control: the OR nested under the anchor's AND stays a proof.
+    expect(
+      one(
+        'exists (select 1 from projects pr where pr.owner_id = auth.uid() and (pr.id = t.project_id or pr.is_public))',
+      )?.anonUnsat,
+    ).toBe(true);
+  });
+
+  it("F4: a role literal is compared as PostgreSQL would read it — casts, parens and jsonb quoting can't hide 'anon'", () => {
+    for (const expr of [
+      "auth.role() in ('anon'::text)",
+      "(select auth.role()) in ('anon'::text, 'authenticated'::text)",
+      "auth.role() in (('anon'))",
+      `auth.jwt() -> 'role' = '"anon"'`,
+      `(auth.jwt() -> 'role') = to_jsonb('anon'::text)`,
+      `current_setting('request.jwt.claims', true)::jsonb -> 'role' = '"anon"'`,
+      // bpchar comparison ignores trailing blanks, so this IS anon: only a plain role name is a proof.
+      "auth.role()::bpchar = 'anon '",
+      "current_user = 'anon'::name",
+    ]) {
+      expect(one(expr)?.anonUnsat, expr).toBe(false);
+    }
+    for (const expr of [
+      "auth.role() in ('authenticated'::text)",
+      "auth.role() in ('authenticated', 'service_role')",
+      "auth.role() = 'service_role'::text",
+      "(auth.jwt() ->> 'role') = 'admin'",
+    ]) {
+      expect(one(expr)?.anonUnsat, expr).toBe(true);
+    }
+  });
+
+  it('F9: lists a custom call as gating only where its own result decides the row', () => {
+    for (const [expr, calls] of [
+      ['public.is_member(project_id)', ['public.is_member']],
+      ['"public"."is_member"(project_id)', ['public.is_member']],
+      ["public.is_member(project_id) and status <> 'archived'", ['public.is_member']],
+      ['(select public.is_member(project_id))', ['public.is_member']],
+      ['(public.is_member(project_id))', ['public.is_member']],
+      // A negated, compared or wrapped call is satisfied by exactly the callers the helper rejects.
+      ['not public.is_member(project_id)', []],
+      ['not (public.is_member(project_id))', []],
+      ['public.is_member(project_id) is not true', []],
+      ['public.is_member(project_id) = false', []],
+      ['public.is_member(project_id) is not null', []],
+      ['coalesce(public.is_member(project_id), true)', []],
+      ['exists (select public.is_member(project_id))', []],
+      ['case when public.is_member(project_id) then false else true end', []],
+      ['x between 1 and public.is_member(project_id)', []],
+      ['auth.uid() = user_id', []],
+    ] as const) {
+      expect(one(expr)?.gatingCalls, expr).toEqual(calls);
+    }
+  });
+
+  it('B23: marks disjuncts that hide boolean structure as not simple', () => {
+    expect(one('auth.uid() = user_id')?.simple).toBe(true);
+    expect(one('auth.uid() = coalesce(user_id, auth.uid())')?.simple).toBe(false);
+    expect(one('case when auth.uid() = user_id then true else true end')?.simple).toBe(false);
+    expect(one('auth.uid() is not null')?.simple).toBe(true);
+  });
+
+  // `owner-bound` is a substring verdict (an identity, `=`, something column-like): it is also what a
+  // tautology or a wrapped comparison looks like. Only a top-level conjunct that binds the identity to a
+  // plain column proves "only rows they own" — anything else must not be labeled as owner scope.
+  it('marks a disjunct owner-anchored only when a top-level conjunct binds the identity to a column', () => {
+    for (const expr of [
+      'auth.uid() = owner',
+      'user_id = auth.uid()',
+      'auth.uid() = docs.owner',
+      '(select auth.uid()) = user_id',
+      '(select auth.uid() as uid) = owner',
+      '(select auth.uid()::text) = user_id',
+      '( SELECT "auth"."uid"() AS "uid") = "user_id"',
+      '(( SELECT ("auth"."uid"())::"text" AS "uid") = ("user_id")::"text")',
+      '"user_id" = "auth"."uid"()',
+      'auth.uid()::text = user_id::text',
+      "auth.jwt() ->> 'sub' = user_id::text",
+      "lower(email) = lower(auth.jwt() ->> 'email')",
+      'auth.uid() in (sender_id, receiver_id)',
+      'auth.uid() = any(member_ids)',
+      'auth.uid() = user_id and deleted_at is null',
+      "status = 'active' and auth.uid() = user_id",
+    ]) {
+      expect(one(expr)?.ownerAnchored, expr).toBe(true);
+    }
+  });
+
+  it('never marks a tautology or a wrapped comparison owner-anchored, though it looks owner-bound', () => {
+    for (const expr of [
+      // Same identity on both sides: true for every logged-in user, so ALL rows.
+      'auth.uid() = auth.uid()',
+      'auth.uid()::text = auth.uid()::text',
+      'auth.uid() in (owner, auth.uid())',
+      "auth.jwt() ->> 'sub' = auth.uid()::text",
+      'auth.uid() = (select auth.uid())',
+      // IS / ISNULL / NOTNULL bind looser than `=`: `(auth.uid() = owner) IS NOT NULL` is every row.
+      'auth.uid() = owner is not null',
+      'auth.uid() = owner notnull',
+      'auth.uid() = owner is null',
+      // Every OTHER user's rows.
+      '(auth.uid() = owner) = false',
+      // The column side is a call whose result we cannot see.
+      'auth.uid() = señor(owner)',
+      'auth.uid() = any(array[a, b])',
+      // The role claim is role-valued, not an identity.
+      "auth.jwt() ->> 'role' = role_col",
+      // A session constant is no column: one caller whose id equals it reads every row.
+      "auth.jwt() ->> 'sub' = current_schema",
+      'auth.uid()::text = current_catalog',
+    ]) {
+      const d = one(expr);
+      expect(d?.ownerAnchored, expr).toBe(false);
+    }
+    // The shapes above that classify owner-bound are exactly the ones the label used to mislead on.
+    expect(one('auth.uid() = auth.uid()')?.cls).toBe('owner-bound');
+    expect(one('auth.uid() = owner is not null')?.cls).toBe('owner-bound');
+  });
+
+  it('E: names a gating call with PostgreSQL identity — quoted parts exact, unquoted parts folded', () => {
+    for (const [expr, calls] of [
+      ['public."Is_Member"(project_id)', ['public."Is_Member"']],
+      ["PUBLIC.IS_MEMBER(project_id) AND status <> 'x'", ['public.is_member']],
+      ['(SELECT "public"."Is_Member"(project_id) AS "m")', ['public."Is_Member"']],
+      ['(select public.is_member(project_id) as m)', ['public.is_member']],
+      ['"public.is_member"(project_id)', ['"public.is_member"']],
+      ['CASE WHEN public.is_member(project_id) THEN true END', []],
+      ['NOT public.is_member(project_id)', []],
+    ] as const) {
+      expect(one(expr)?.gatingCalls, expr).toEqual(calls);
+    }
+  });
+
+  it('every gating call is one of the custom calls `customCallsIn` reports (property)', () => {
+    const atoms = [
+      'public.is_member(project_id)',
+      'public."Is_Member"(project_id)',
+      '"Public".is_member(x)',
+      '(select app.can_read(id))',
+      "status = 'is_admin(x)'",
+      'auth.uid() = user_id',
+      'not has_role(x)',
+      'coalesce(f(x), true)',
+    ];
+    fc.assert(
+      fc.property(
+        fc.array(fc.constantFrom(...atoms), { minLength: 1, maxLength: 4 }),
+        fc.constantFrom(' and ', ' AND '),
+        (parts, sep) => {
+          const expr = parts.join(sep);
+          const gating = one(expr)?.gatingCalls ?? [];
+          const calls = customCallsIn(expr) ?? [];
+          return gating.every((g) => calls.includes(g));
+        },
+      ),
+    );
+  });
+
+  it('N2: is keyword-aware, so `and (` is not a custom call while the scanner class stays unchanged', () => {
+    const expr = "public.is_member(project_id) and (status = 'active')";
+    expect(one(expr)?.cls).toBe('function-delegated');
+    expect(customCallsIn(expr)).toEqual(['public.is_member']);
+  });
+
+  it('fails closed: over-long input returns undefined, and the length guard keeps it fast (REL-01)', () => {
+    const huge = `auth.uid() = user_id ${'or (a = 1) '.repeat(2_000)}`;
+    const t0 = process.cpuUsage().user / 1000;
+    expect(analyzeForDiff(huge)).toBeUndefined();
+    expect(analyzeForDiff('')).toBeUndefined();
+    expect(process.cpuUsage().user / 1000 - t0).toBeLessThan(1_000);
+  });
+
+  it('every disjunct is a substring of the input (property)', () => {
+    fc.assert(
+      fc.property(
+        fc.array(fc.constantFrom('auth.uid() = user_id', 'true', "status = 'x'", '(a or b)'), {
+          minLength: 1,
+          maxLength: 5,
+        }),
+        (branches) => {
+          const expr = branches.join(' or ');
+          for (const d of analyzeForDiff(expr) ?? []) {
+            expect(expr).toContain(d.expr);
+          }
+        },
+      ),
+    );
+  });
+});
+
+// A quoted identifier is always a NAME to PostgreSQL: never a keyword or literal (`"false"` is a column),
+// case-preserving (`"AUTH"` is not `auth`), and free to hold dots, parentheses and spaces (`"auth.uid"`
+// is one function name). Splicing its text into the code let a crafted name pose as `false`, as a
+// session proof or as `auth.uid()` — a deny / anon-unsatisfiable verdict on a policy anon CAN satisfy.
+describe('quoted identifiers are names, never code', () => {
+  const LOOK_ALIKES: readonly (readonly [string, PredicateClass])[] = [
+    ['"false"', 'unknown'],
+    ['"False"', 'unknown'],
+    ['("false")', 'unknown'],
+    ['"true"', 'unknown'],
+    ['"auth.uid() is not null"', 'unknown'],
+    ['("auth.uid() is not null")', 'unknown'],
+    ['"auth.uid"() = owner', 'function-delegated'],
+    ['"AUTH".uid() = owner', 'function-delegated'],
+    ['auth."UID"() = owner', 'function-delegated'],
+    ['"AUTH"."UID"() = user_id', 'function-delegated'],
+    [`"current_user" = 'admin'`, 'unknown'],
+    [`"auth"."role"() = 'authentic"ated'`, 'role-delegated'],
+    ['"Lower"(x) = y', 'function-delegated'],
+    ['"coalesce"(owner, x) = auth.uid()', 'function-delegated'],
+    ['"exists"(x)', 'function-delegated'],
+  ];
+
+  for (const [expr, expected] of LOOK_ALIKES) {
+    it(`reads ${expr} as the name it is (${expected})`, () => {
+      expect(classifyPredicate(expr)).toBe(expected);
+      const parts = analyzeForDiff(expr);
+      expect(parts?.map((d) => d.cls)).toEqual([expected]);
+      expect(parts?.[0]?.anonUnsat).toBe(false);
+    });
+  }
+
+  it('keeps the pg_dump / declarative forms whose quoted names fold to plain names', () => {
+    for (const [expr, cls] of [
+      ['( SELECT "auth"."uid"() AS "uid") = "user_id"', 'owner-bound'],
+      ['"auth"."uid"() = owner', 'owner-bound'],
+      ['"auth"."uid"() IS NOT NULL', 'authenticated-only'],
+      [`"auth"."role"() = 'service_role'::"text"`, 'role-delegated'],
+      ['"userId" = auth.uid()', 'owner-bound'],
+      ['"user" = auth.uid()', 'owner-bound'],
+      ['"Owner Id"::text = auth.uid()::text', 'owner-bound'],
+      ['"public"."is_admin"()', 'function-delegated'],
+    ] as const) {
+      expect(classifyPredicate(expr), expr).toBe(cls);
+      const parts = analyzeForDiff(expr);
+      expect(
+        parts?.map((d) => d.cls),
+        expr,
+      ).toEqual([cls]);
+      if (cls !== 'function-delegated') {
+        expect(parts?.[0]?.anonUnsat, expr).toBe(true);
+      }
+    }
+  });
+
+  it('never splits a conjunct inside a quoted name', () => {
+    // `(auth.uid() = "a and") IS NULL` is TRUE for anon: the AND is part of the column name.
+    expect(analyzeForDiff('auth.uid() = "a and" is null')?.[0]?.anonUnsat).toBe(false);
+    expect(analyzeForDiff('auth.uid() = "a and"')?.[0]?.anonUnsat).toBe(true);
+  });
+
+  it('a quoted name glued to a keyword does not fuse with it', () => {
+    // `"x"or true` is `x OR true` and `"x"is distinct from y` is `x IS DISTINCT FROM y`: the word
+    // boundary PostgreSQL sees survives, so the hidden boolean structure is still seen.
+    expect(analyzeForDiff('auth.uid() = owner and ("x"or true)')?.[0]?.simple).toBe(false);
+    expect(analyzeForDiff('auth.uid() = owner and "x"is distinct from y')?.[0]?.simple).toBe(false);
+  });
+
+  it('a quoted name with any content classifies like a plain column (property)', () => {
+    const contexts = [
+      (q: string) => q,
+      (q: string) => `${q} = auth.uid()`,
+      (q: string) => `${q} is not null`,
+      (q: string) => `auth.uid() = ${q} is null`,
+      (q: string) => `${q}() = owner`,
+      (q: string) => `${q}.uid() = owner`,
+      (q: string) => `status = 'x' and ${q}`,
+    ];
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          fc.string({ minLength: 1, maxLength: 24 }).filter((s) => !/^[a-z_][a-z0-9_$]*$/.test(s)),
+          // Plain spellings that are keywords, literals or grammar constructs when unquoted.
+          fc.constantFrom(
+            'false',
+            'true',
+            'null',
+            'and',
+            'or',
+            'not',
+            'is',
+            'in',
+            'any',
+            'all',
+            'some',
+            'select',
+            'from',
+            'where',
+            'exists',
+            'case',
+            'coalesce',
+            'nullif',
+            'greatest',
+            'current_user',
+            'session_user',
+            'user',
+            'unknown',
+            'distinct',
+            'between',
+            'filter',
+            'over',
+          ),
+        ),
+        fc.constantFrom(...contexts),
+        (content, ctx) => {
+          const quoted = `"${content.replace(/"/g, '""')}"`;
+          const plain = 'some_plain_col';
+          expect(classifyPredicate(ctx(quoted))).toBe(classifyPredicate(ctx(plain)));
+          expect(analyzeForDiff(ctx(quoted))?.map((d) => [d.cls, d.anonUnsat])).toEqual(
+            analyzeForDiff(ctx(plain))?.map((d) => [d.cls, d.anonUnsat]),
+          );
+        },
+      ),
+    );
+  });
+});
+
+// Quoted names are rewritten one run at a time. Measured as the RATIO of two sizes, interleaved and best
+// of three, so a slow or loaded machine slows both sides alike: 8x the names cost ~8x the time.
+describe('quoted-name normalization — cost grows linearly with the number of names', () => {
+  const dense = (n: number): string =>
+    Array.from({ length: n }, (_, i) => `"Col ${i}" = "auth"."uid"()`).join(' and ');
+  const elapsed = (expr: string): number => {
+    const started = process.cpuUsage().user / 1000;
+    for (let k = 0; k < 20; k += 1) {
+      classifyPredicate(expr);
+      analyzeForDiff(expr);
+    }
+    return process.cpuUsage().user / 1000 - started;
+  };
+
+  it('8x the quoted names cost under 30x the time', () => {
+    const small = dense(30);
+    const large = dense(240);
+    expect(large.length).toBeLessThan(8192); // under the REL-01 cap: the work is really done
+    expect(classifyPredicate(large)).toBe('owner-bound');
+    elapsed(small); // warm-up: JIT and regex caches
+    let fastestSmall = Number.POSITIVE_INFINITY;
+    let fastestLarge = Number.POSITIVE_INFINITY;
+    for (let run = 0; run < 3; run += 1) {
+      fastestSmall = Math.min(fastestSmall, elapsed(small));
+      fastestLarge = Math.min(fastestLarge, elapsed(large));
+    }
+    expect(fastestLarge / fastestSmall).toBeLessThan(30);
+  }, 60_000);
+});
+
+describe('analyzeForDiff — identifiers continue with `$` and non-ASCII letters', () => {
+  it('never reads the `and` inside `a$and` / `dueñand` as a conjunction', () => {
+    // `auth.uid() = a$and is null` is `(auth.uid() = a$and) IS NULL` — TRUE for anon.
+    expect(analyzeForDiff('auth.uid() = a$and is null')?.[0]?.anonUnsat).toBe(false);
+    expect(analyzeForDiff('auth.uid() = dueñand is null')?.[0]?.anonUnsat).toBe(false);
+    expect(analyzeForDiff('auth.uid() = a$and')?.[0]?.anonUnsat).toBe(true);
+    expect(analyzeForDiff('auth.uid() = a$ and a$ is not null')?.[0]?.anonUnsat).toBe(true);
+  });
+
+  it('never reads the `or` inside `x$or` / `señor` as a disjunction', () => {
+    expect(analyzeForDiff('x$or = 1')).toHaveLength(1);
+    expect(analyzeForDiff('señor = 1')).toHaveLength(1);
+  });
+});
+
+describe('customCallsIn — PostgreSQL identifier identity (E)', () => {
+  it('folds unquoted names and keeps quoted ones exact, so a look-alike is a different name', () => {
+    for (const [expr, calls] of [
+      ['public.is_member(x)', ['public.is_member']],
+      ['Public.Is_Member(x)', ['public.is_member']],
+      ['"public"."is_member"(x)', ['public.is_member']],
+      ['public . is_member (x)', ['public.is_member']],
+      ['public."Is_Member"(x)', ['public."Is_Member"']],
+      ['"Public".is_member(x)', ['"Public".is_member']],
+      // One quoted identifier holding a dot names a function in the search path, not public.is_member.
+      ['"public.is_member"(x)', ['"public.is_member"']],
+      // A quote inside a quoted name is part of it.
+      ['"a""b"(x)', ['"a""b"']],
+    ] as const) {
+      expect(customCallsIn(expr), expr).toEqual(calls);
+    }
+  });
+
+  it('never reads a name from the middle of a longer word (non-ASCII letters belong to it)', () => {
+    expect(customCallsIn('pwned_ñis_member(x)')).toEqual(['"pwned_ñis_member"']);
+    expect(customCallsIn('evaluación_is_member(x)')).toEqual(['"evaluación_is_member"']);
+    expect(customCallsIn('x = 1e10 and is_member(y)')).toEqual(['is_member']);
+    expect(customCallsIn('$1is_member(y)')).toEqual([]);
+  });
+
+  it('skips calls spelled inside string literals and comments', () => {
+    expect(customCallsIn("status = 'is_admin(x)' /* has_role(y) */ -- grant(z)\n")).toEqual([]);
+    expect(customCallsIn("auth.jwt() ->> 'x(' = 'y'")).toEqual([]);
+  });
+
+  it('excludes a keyword only when it is a bare word — a quoted "and" is a function call', () => {
+    expect(customCallsIn('a and (b) or not (c)')).toEqual([]);
+    expect(customCallsIn('"and"(x)')).toEqual(['and']);
+    expect(customCallsIn('"auth"."uid"() = user_id and lower(x) = y')).toEqual([]);
+    expect(customCallsIn('"AUTH"."UID"() = user_id')).toEqual(['"AUTH"."UID"']);
+  });
+
+  it('a quoted spelling of a grammar construct is a call by name, not the construct', () => {
+    // `coalesce(…)` is a CoalesceExpr and `exists (…)` a sublink, but `"coalesce"(…)` / `"exists"(…)`
+    // look a function of that name up on the search_path — a custom call, as classification reads it.
+    expect(customCallsIn('"coalesce"(owner, x) = auth.uid()')).toEqual(['coalesce']);
+    expect(customCallsIn('"exists"(x)')).toEqual(['exists']);
+    expect(analyzeForDiff('"exists"(x)')?.[0]?.gatingCalls).toEqual(['exists']);
+    expect(customCallsIn('coalesce(owner, x) = auth.uid() and exists (select 1)')).toEqual([]);
+    // A quoted spelling of an ordinary builtin function IS that function.
+    expect(customCallsIn('"lower"(owner_ref) = x')).toEqual([]);
+  });
+
+  it('stays linear on long inputs (REL-01)', () => {
+    const long = `${'a.'.repeat(2_000)}b(x) ${'"q" '.repeat(500)}`;
+    const t0 = process.cpuUsage().user / 1000;
+    expect(customCallsIn(long)?.length).toBe(1);
+    expect(process.cpuUsage().user / 1000 - t0).toBeLessThan(1_000);
+  });
+});
+
+// #10: PostgreSQL resolves an unqualified call across every schema on the search_path by argument types,
+// so `public.lower(varchar)` beats `pg_catalog.lower(text)` for a varchar column. A builtin name the
+// migrations define is therefore no longer known to be the builtin.
+describe('customCallsIn / analyzeForDiff — a builtin name the migrations define (#10)', () => {
+  const shadowed = (...names: string[]) => ({ searchPathFunctions: new Set(names) });
+  const OWN = 'lower(owner_ref) = auth.uid()::text';
+
+  it('reports an unqualified call to a defined builtin name as custom, and only then', () => {
+    expect(customCallsIn(OWN)).toEqual([]);
+    expect(customCallsIn(OWN, shadowed())).toEqual([]);
+    expect(customCallsIn(OWN, shadowed('is_member', 'upper'))).toEqual([]);
+    expect(customCallsIn(OWN, shadowed('lower'))).toEqual(['lower']);
+    // A quoted spelling that folds to the same name resolves the same way.
+    expect(customCallsIn('"lower"(owner_ref) = x', shadowed('lower'))).toEqual(['lower']);
+  });
+
+  it('reads the predicate as a delegated, unverifiable check instead of owner-bound', () => {
+    expect(analyzeForDiff(OWN)?.map((d) => d.cls)).toEqual(['owner-bound']);
+    expect(analyzeForDiff(OWN, shadowed('lower'))?.map((d) => d.cls)).toEqual([
+      'function-delegated',
+    ]);
+    const gated = analyzeForDiff('now(x)', shadowed('now'));
+    expect(gated?.[0]?.gatingCalls).toEqual(['now']);
+  });
+
+  it('never captures a builtin the grammar turns into a fixed construct (coalesce, trim, exists, …)', () => {
+    for (const expr of [
+      'coalesce(owner_ref, x) = auth.uid()::text',
+      "trim(both ' ' from owner_ref) = auth.uid()::text",
+      'greatest(a, b) > 0 and nullif(a, b) is null and least(a, b) < 9',
+      "position('x' in owner_ref) > 0",
+      'exists (select 1 from m where m.user_id = auth.uid())',
+      'status in (select s from m)',
+    ]) {
+      const names = ['coalesce', 'trim', 'greatest', 'nullif', 'least', 'position', 'exists', 'in'];
+      expect(customCallsIn(expr, shadowed(...names)), expr).toEqual([]);
+      expect(
+        analyzeForDiff(expr, shadowed(...names))?.map((d) => d.cls),
+        expr,
+      ).toEqual(analyzeForDiff(expr)?.map((d) => d.cls));
+    }
+    // `substring(a, b, c)` is a plain by-name call (only the FROM/FOR form is fixed syntax).
+    expect(customCallsIn('substring(owner_ref, 1, 3) = x', shadowed('substring'))).toEqual([
+      'substring',
+    ]);
+  });
+
+  it('leaves the scanner`s classifyPredicate calibration unchanged', () => {
+    expect(classifyPredicate(OWN)).toBe('owner-bound');
+  });
+
+  it('with no defined names, is exactly the plain analysis (property)', () => {
+    const atoms = [
+      'lower(owner_ref) = auth.uid()::text',
+      'public.is_member(project_id)',
+      'abs(x) > 1',
+      "status = 'x'",
+      'auth.uid() = user_id',
+      'round(n) = 2',
+    ];
+    fc.assert(
+      fc.property(
+        fc.array(fc.constantFrom(...atoms), { minLength: 1, maxLength: 4 }),
+        fc.constantFrom(' and ', ' or '),
+        (parts, sep) => {
+          const expr = parts.join(sep);
+          expect(customCallsIn(expr, shadowed())).toEqual(customCallsIn(expr));
+          expect(analyzeForDiff(expr, shadowed())).toEqual(analyzeForDiff(expr));
+        },
+      ),
+    );
   });
 });

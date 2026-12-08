@@ -16,7 +16,10 @@ export interface FindingParts {
   readonly severity?: Severity;
 }
 
-/** Assemble a `DynamicFinding`, filling identity/owasp/docs/routePath from the probe + context. */
+/**
+ * Assemble a `DynamicFinding`, filling identity/owasp/docs/routePath from the probe + context. The fields
+ * stay raw here; the engine redacts every reported finding (`redactFinding`) before it leaves the run.
+ */
 export function dynamicFinding(
   meta: ProbeMeta,
   ctx: ProbeContext,

@@ -1,0 +1,3 @@
+# The rls-diff demo is pinned byte-for-byte by packages/cli/src/examples-golden.test.ts; keep LF on
+# every platform so a Windows checkout with core.autocrlf=true cannot break the golden comparison.
+examples/rls-diff-demo/** text eol=lf

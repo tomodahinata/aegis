@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { scan } from '@aegiskit/scanner';
@@ -74,6 +74,25 @@ describe('runFix — preview', () => {
     expect(out).toContain('AUTO ✎');
     expect(out).toContain('Wrap POST with secureRoute');
   });
+
+  // /dev/null stands in for a FIFO or /dev/stdin, whose read never ends.
+  it.skipIf(process.platform === 'win32')(
+    'reads neither source nor middleware through a link to a special file',
+    () => {
+      const root = tmpProject({ 'next.config.ts': 'export default {};\n' });
+      symlinkSync('/dev/null', join(root, 'dev.ts'));
+      symlinkSync('/dev/null', join(root, 'middleware.ts'));
+      const { code, out } = run({ ...baseArgs(root), format: 'json' });
+      expect(code).toBe(EXIT.CLEAN);
+      const unread = (JSON.parse(out).items as { ruleId: string; file: string; problem: string }[])
+        .filter((item) => item.ruleId === 'scan/analysis-error')
+        .map((item) => [item.file, item.problem.includes('not a regular file')]);
+      expect(unread).toEqual([
+        ['dev.ts', true],
+        ['middleware.ts', true],
+      ]);
+    },
+  );
 });
 
 describe('runFix --write', () => {

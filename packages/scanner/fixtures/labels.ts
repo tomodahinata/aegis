@@ -54,8 +54,9 @@ export const TS_LABELS: readonly FixtureLabel[] = [
 ];
 
 /**
- * The SQL corpus is a single directory (`fixtures/sql/vuln`) whose migrations together exercise every
- * RLS rule — modeled as one label whose `expect` set is the full RLS rule roster.
+ * The main SQL corpus is one directory (`fixtures/sql/vuln`) whose migrations together exercise every
+ * RLS rule — modeled as one label whose `expect` set is the full RLS rule roster. Further directories
+ * isolate one construct each, so a regression in that construct cannot hide behind the main corpus.
  */
 export const SQL_LABELS: readonly FixtureLabel[] = [
   {
@@ -69,4 +70,25 @@ export const SQL_LABELS: readonly FixtureLabel[] = [
       'rls/anon-table-grant',
     ],
   },
+  // A permissive write policy that exists only inside static DO blocks (idempotent-migration idiom).
+  { dir: 'vuln-do-block', expect: ['rls/permissive-write-policy'] },
+  // A schema-wide grant to anon on a schema other than public (`auth`).
+  { dir: 'vuln-schema-grant', expect: ['rls/anon-table-grant'] },
+  // A DO block the replay cannot evaluate (ELSE behind a pg_roles guard) creating an RLS-less table.
+  { dir: 'vuln-unanalyzed', expect: ['rls/unanalyzed-access-sql'] },
+  // SECURITY DEFINER written after the body (the Supabase quickstart's handle_new_user).
+  { dir: 'vuln-definer-after-body', expect: ['rls/security-definer-search-path'] },
+  // A static DISABLE in a later migration after a pg_tables loop enabled RLS: provably off again. The
+  // loop itself is (correctly) surfaced for review by rls/unanalyzed-access-sql.
+  {
+    dir: 'vuln-disable-after-procedural',
+    expect: ['rls/table-without-rls'],
+    allow: ['rls/unanalyzed-access-sql'],
+  },
+  // A partition without RLS of a parent that has it: the parent's policies do not cover it.
+  { dir: 'vuln-partition', expect: ['rls/table-without-rls'] },
+  // `SELECT … INTO` at top level creates a table, without the source table's RLS.
+  { dir: 'vuln-select-into', expect: ['rls/table-without-rls'] },
+  // A foreign table in public: PostgreSQL has no RLS for one.
+  { dir: 'vuln-foreign-table', expect: ['rls/unanalyzed-access-sql'] },
 ];

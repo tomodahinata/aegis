@@ -4,7 +4,7 @@
  * path and exported HTTP methods. Explicit URL targets cover routes static can't see.
  */
 
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, type Stats, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { classifyFile, parseSource } from '@aegiskit/scanner';
 import type { Target } from '../probes/types';
@@ -41,15 +41,16 @@ function collectRouteFiles(dir: string, out: string[]): void {
       continue;
     }
     const full = join(dir, entry);
-    let isDir = false;
+    let stat: Stats;
     try {
-      isDir = statSync(full).isDirectory();
+      stat = statSync(full);
     } catch {
       continue;
     }
-    if (isDir) {
+    if (stat.isDirectory()) {
       collectRouteFiles(full, out);
-    } else if (ROUTE_FILE.test(entry)) {
+    } else if (stat.isFile() && ROUTE_FILE.test(entry)) {
+      // Regular files only: reading a FIFO or a terminal, directly or through a link, blocks forever.
       out.push(full);
     }
   }

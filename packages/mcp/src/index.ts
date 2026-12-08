@@ -10,4 +10,4 @@ export {
   type ScanSummary,
   scanAndSummarize,
 } from './scan-service';
-export { createAegisMcpServer, SERVER_INFO } from './server';
+export { type AegisMcpServerOptions, createAegisMcpServer, SERVER_INFO } from './server';

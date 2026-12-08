@@ -10,6 +10,14 @@
  * manual penetration testing.
  */
 
+export {
+  type AuthorizationAck,
+  type Budget,
+  DEFAULT_BUDGET,
+  type RemoteConsent,
+  resolveBudget,
+  ScopeError,
+} from '@aegiskit/net-safety';
 export { type CorrelatedResult, type Correlation, correlate } from './correlate';
 export {
   type PlannedRequest,
@@ -31,5 +39,3 @@ export type {
   Target,
 } from './probes/types';
 export { toFinding, toScanResult } from './report';
-export { type Budget, DEFAULT_BUDGET, resolveBudget } from './safety/budget';
-export { type AuthorizationAck, type RemoteConsent, ScopeError } from './safety/consent';

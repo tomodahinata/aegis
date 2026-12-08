@@ -1,7 +1,7 @@
 {
   "name": "@aegiskit/scanner",
   "version": "0.3.0",
-  "description": "Static analysis engine that finds the security gaps a runtime library can't fix — grounded in real vibe-coded Next.js/Supabase mistakes.",
+  "description": "Static analysis engine behind Aegis: Supabase RLS & Next.js authorization (IDOR) checks over code and SQL migrations. No DB connection needed.",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
@@ -39,19 +39,21 @@
     "vitest": "catalog:"
   },
   "engines": {
-    "node": ">=24.0.0"
+    "node": ">=22.0.0"
   },
   "keywords": [
-    "security",
+    "supabase",
+    "rls",
+    "row-level-security",
+    "postgres",
+    "nextjs",
+    "authorization",
+    "idor",
     "sast",
     "static-analysis",
     "taint-analysis",
-    "nextjs",
-    "supabase",
-    "rls",
-    "idor",
     "owasp",
-    "appsec"
+    "security"
   ],
   "author": "tomodahinata",
   "homepage": "https://github.com/tomodahinata/aegis/tree/main/packages/scanner#readme",

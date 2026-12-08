@@ -2,6 +2,8 @@
 
 An ESLint flat-config preset that catches a few high-confidence Aegis security mistakes **at edit time**, complementing the (more precise) `aegis scan`. Implemented purely with core ESLint's `no-restricted-syntax` — no plugins, no custom rules — and tuned to be **false-positive-free**.
 
+> New to Aegis? Start with the CLI: `npx @aegiskit/cli scan` (and `npx @aegiskit/cli diff --base origin/main` for Supabase RLS access changes) — see [`@aegiskit/cli`](https://github.com/tomodahinata/aegis/tree/main/packages/cli#readme).
+
 ## Use
 
 ```js

@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
+import { readRegularFile } from '../read-file';
 
 const MARKER = '/* aegis:managed */';
 
@@ -27,6 +28,15 @@ export interface MiddlewareScaffold {
   readonly contents: string;
 }
 
+/** A file that cannot be read (a link to a FIFO or device, no permission) is not ours, so it is left alone. */
+function isOurs(path: string): boolean {
+  try {
+    return readRegularFile(path).includes(MARKER);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Decide where/whether a `secure()` middleware should be scaffolded — pure (no writes), so both
  * `init` and `fix` share one source of truth for the template and target resolution.
@@ -40,10 +50,8 @@ export function planMiddlewareScaffold(cwd: string): MiddlewareScaffold {
   const target = existing ?? join(cwd, hasSrc ? 'src/middleware.ts' : 'middleware.ts');
   const shown = relative(cwd, target) || target;
 
-  let status: ScaffoldStatus = 'absent';
-  if (existing) {
-    status = readFileSync(existing, 'utf8').includes(MARKER) ? 'managed' : 'unmanaged';
-  }
+  const status: ScaffoldStatus =
+    existing === undefined ? 'absent' : isOurs(existing) ? 'managed' : 'unmanaged';
   return { status, target, shown, contents: MIDDLEWARE_TEMPLATE };
 }
 

@@ -8,8 +8,12 @@ import {
   tableWithoutRls,
   writePolicyWithoutCheck,
 } from './rls';
+import { unanalyzedAccessSql } from './unanalyzed';
 
-/** The built-in Supabase RLS verification rules (zero-false-positive on a correct RLS design). */
+/**
+ * The built-in Supabase RLS verification rules (zero-false-positive on a correct RLS design), plus the
+ * low-confidence review prompt for access-relevant SQL the model could not interpret.
+ */
 export const ALL_SQL_RULES: readonly SqlRule[] = [
   tableWithoutRls,
   securityDefinerSearchPath,
@@ -18,6 +22,7 @@ export const ALL_SQL_RULES: readonly SqlRule[] = [
   policyNotOwnerScoped,
   anonWritablePolicy,
   anonTableGrant,
+  unanalyzedAccessSql,
 ];
 
 export {
@@ -27,5 +32,6 @@ export {
   policyNotOwnerScoped,
   securityDefinerSearchPath,
   tableWithoutRls,
+  unanalyzedAccessSql,
   writePolicyWithoutCheck,
 };

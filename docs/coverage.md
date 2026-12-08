@@ -14,50 +14,70 @@
 
 Every finding is one of three **methods**, ordered by strength of evidence:
 
-- **Taint (dataflow)** — a proven source→sink path (the path is attached to the finding). Hard evidence.
+- **Taint (dataflow)** — a traced source→sink path (the path is attached to the finding). Hard evidence.
 - **Semantic** — structural AST / SQL-predicate / regex-complexity analysis. Hard evidence.
 - **Heuristic (advisory)** — a low-noise pattern or name match that surfaces a spot to review. It is a
-  prompt, not proof; these are reported at medium confidence and **do not fail CI by default**.
+  prompt, not proof; these are reported at medium or low confidence and **do not fail CI by default**.
 
-Built-in rules: **33** total — 9 taint, 11 semantic, 13 heuristic. Dynamic confirmation (below) can upgrade a static finding to "confirmed".
+Built-in rules: **34** total — 9 taint, 11 semantic, 14 heuristic. Dynamic confirmation (below) can upgrade a static finding to "confirmed".
 
 ## Rules
 
 | Rule | Detects | Severity | Method | OWASP |
 |---|---|---|---|---|
-| `authz/idor-tainted-scope` | Ownership filter bound to request-controlled input (IDOR) | HIGH | Taint (dataflow) | A01:2021 Broken Access Control |
-| `authz/missing-access-filter` | Data query without a visible authorization check | HIGH | Heuristic (advisory) | A01:2021 Broken Access Control |
-| `csp/nonce-minted-unused` | CSP nonce minted but never used | HIGH | Semantic | A05:2021 Security Misconfiguration |
-| `csp/unsafe-inline` | CSP allows 'unsafe-inline'/'unsafe-eval' | HIGH | Heuristic (advisory) | A05:2021 Security Misconfiguration |
-| `xss/dangerous-html-unsanitized` | dangerouslySetInnerHTML from an unsanitized source | HIGH | Heuristic (advisory) | A03:2021 Injection |
-| `xss/tainted-dom-sink` | Untrusted input reaches a DOM HTML sink | HIGH | Taint (dataflow) | A03:2021 Injection |
-| `dom/postmessage-origin-missing` | window "message" handler trusts data without checking origin | MEDIUM | Semantic | A08:2021 Software and Data Integrity Failures |
-| `crypto/insecure-randomness` | Security token built from Math.random() | HIGH | Heuristic (advisory) | A02:2021 Cryptographic Failures |
-| `crypto/non-constant-time-compare` | Secret compared with a non-constant-time operator | HIGH | Heuristic (advisory) | A02:2021 Cryptographic Failures |
-| `crypto/weak-hash` | Weak hash algorithm (MD5/SHA-1) | HIGH | Heuristic (advisory) | A02:2021 Cryptographic Failures |
-| `csrf/missing-origin-check` | Cookie-authenticated mutation lacks an Origin/CSRF check | HIGH | Heuristic (advisory) | A01:2021 Broken Access Control |
-| `secrets/committed-literal` | Hard-coded secret in committed source | HIGH | Heuristic (advisory) | A05:2021 Security Misconfiguration |
-| `injection/code` | Untrusted input reaches dynamic code execution | BLOCKER | Taint (dataflow) | A03:2021 Injection |
-| `injection/command` | Untrusted input reaches a shell command | BLOCKER | Taint (dataflow) | A03:2021 Injection |
-| `injection/path-traversal` | Untrusted input builds a filesystem path | HIGH | Taint (dataflow) | A01:2021 Broken Access Control |
-| `injection/sql` | Untrusted input reaches a SQL query | BLOCKER | Taint (dataflow) | A03:2021 Injection |
-| `redirect/open-redirect` | Redirect to an untrusted target | MEDIUM | Taint (dataflow) | A01:2021 Broken Access Control |
-| `sanitize/incomplete-escape` | Backslash-escaping sanitizer that does not escape the backslash first | HIGH | Taint (dataflow) | A03:2021 Injection |
-| `ratelimit/missing-on-ai-route` | AI/LLM route has no rate limit | HIGH | Heuristic (advisory) | A04:2021 Insecure Design |
-| `redos/quadratic-regex` | Untrusted input matched against a quadratic regex (ReDoS) | MEDIUM | Semantic | A06:2021 Vulnerable and Outdated Components |
-| `redos/super-linear-regex` | Untrusted input matched against a catastrophic regex (ReDoS) | HIGH | Semantic | A06:2021 Vulnerable and Outdated Components |
-| `env/public-secret` | Secret exposed via NEXT_PUBLIC_ prefix | BLOCKER | Heuristic (advisory) | A05:2021 Security Misconfiguration |
-| `env/secret-in-client` | Server secret read in client-reachable code | BLOCKER | Heuristic (advisory) | A01:2021 Broken Access Control |
-| `headers/missing-security-headers` | No security headers emitted | HIGH | Heuristic (advisory) | A05:2021 Security Misconfiguration |
-| `ssrf/tainted-fetch` | Server-side request to an untrusted URL (SSRF) | HIGH | Taint (dataflow) | A10:2021 Server-Side Request Forgery |
-| `rls/anon-table-grant` | Table granted to anon/public | MEDIUM | Semantic | A01:2021 Broken Access Control |
-| `rls/anon-writable` | Anonymous role can modify or delete existing rows | HIGH | Semantic | A01:2021 Broken Access Control |
-| `rls/permissive-write-policy` | Write policy with an unconditional predicate | MEDIUM | Semantic | A01:2021 Broken Access Control |
-| `rls/policy-not-owner-scoped` | RLS policy authenticates the caller but does not scope rows to them | HIGH | Semantic | A01:2021 Broken Access Control |
-| `rls/security-definer-search-path` | SECURITY DEFINER function without a pinned search_path | HIGH | Semantic | A01:2021 Broken Access Control |
-| `rls/table-without-rls` | Public table without Row Level Security | HIGH | Semantic | A01:2021 Broken Access Control |
-| `rls/write-policy-without-check` | Write policy without WITH CHECK | HIGH | Semantic | A01:2021 Broken Access Control |
-| `supabase/service-role-outside-admin` | Supabase service_role key reachable from the client/edge | BLOCKER | Heuristic (advisory) | A01:2021 Broken Access Control |
+| <a name="rule-authz-idor-tainted-scope"></a>`authz/idor-tainted-scope` | Ownership filter bound to request-controlled input (IDOR) | HIGH | Taint (dataflow) | A01:2021 Broken Access Control |
+| <a name="rule-authz-missing-access-filter"></a>`authz/missing-access-filter` | Data query without a visible authorization check | HIGH | Heuristic (advisory) | A01:2021 Broken Access Control |
+| <a name="rule-csp-nonce-minted-unused"></a>`csp/nonce-minted-unused` | CSP nonce minted but never used | HIGH | Semantic | A05:2021 Security Misconfiguration |
+| <a name="rule-csp-unsafe-inline"></a>`csp/unsafe-inline` | CSP allows 'unsafe-inline'/'unsafe-eval' | HIGH | Heuristic (advisory) | A05:2021 Security Misconfiguration |
+| <a name="rule-xss-dangerous-html-unsanitized"></a>`xss/dangerous-html-unsanitized` | dangerouslySetInnerHTML from an unsanitized source | HIGH | Heuristic (advisory) | A03:2021 Injection |
+| <a name="rule-xss-tainted-dom-sink"></a>`xss/tainted-dom-sink` | Untrusted input reaches a DOM HTML sink | HIGH | Taint (dataflow) | A03:2021 Injection |
+| <a name="rule-dom-postmessage-origin-missing"></a>`dom/postmessage-origin-missing` | window "message" handler trusts data without checking origin | MEDIUM | Semantic | A08:2021 Software and Data Integrity Failures |
+| <a name="rule-crypto-insecure-randomness"></a>`crypto/insecure-randomness` | Security token built from Math.random() | HIGH | Heuristic (advisory) | A02:2021 Cryptographic Failures |
+| <a name="rule-crypto-non-constant-time-compare"></a>`crypto/non-constant-time-compare` | Secret compared with a non-constant-time operator | HIGH | Heuristic (advisory) | A02:2021 Cryptographic Failures |
+| <a name="rule-crypto-weak-hash"></a>`crypto/weak-hash` | Weak hash algorithm (MD5/SHA-1) | HIGH | Heuristic (advisory) | A02:2021 Cryptographic Failures |
+| <a name="rule-csrf-missing-origin-check"></a>`csrf/missing-origin-check` | Cookie-authenticated mutation lacks an Origin/CSRF check | HIGH | Heuristic (advisory) | A01:2021 Broken Access Control |
+| <a name="rule-secrets-committed-literal"></a>`secrets/committed-literal` | Hard-coded secret in committed source | HIGH | Heuristic (advisory) | A05:2021 Security Misconfiguration |
+| <a name="rule-injection-code"></a>`injection/code` | Untrusted input reaches dynamic code execution | BLOCKER | Taint (dataflow) | A03:2021 Injection |
+| <a name="rule-injection-command"></a>`injection/command` | Untrusted input reaches a shell command | BLOCKER | Taint (dataflow) | A03:2021 Injection |
+| <a name="rule-injection-path-traversal"></a>`injection/path-traversal` | Untrusted input builds a filesystem path | HIGH | Taint (dataflow) | A01:2021 Broken Access Control |
+| <a name="rule-injection-sql"></a>`injection/sql` | Untrusted input reaches a SQL query | BLOCKER | Taint (dataflow) | A03:2021 Injection |
+| <a name="rule-redirect-open-redirect"></a>`redirect/open-redirect` | Redirect to an untrusted target | MEDIUM | Taint (dataflow) | A01:2021 Broken Access Control |
+| <a name="rule-sanitize-incomplete-escape"></a>`sanitize/incomplete-escape` | Backslash-escaping sanitizer that does not escape the backslash first | HIGH | Taint (dataflow) | A03:2021 Injection |
+| <a name="rule-ratelimit-missing-on-ai-route"></a>`ratelimit/missing-on-ai-route` | AI/LLM route has no rate limit | HIGH | Heuristic (advisory) | A04:2021 Insecure Design |
+| <a name="rule-redos-quadratic-regex"></a>`redos/quadratic-regex` | Untrusted input matched against a quadratic regex (ReDoS) | MEDIUM | Semantic | A06:2021 Vulnerable and Outdated Components |
+| <a name="rule-redos-super-linear-regex"></a>`redos/super-linear-regex` | Untrusted input matched against a catastrophic regex (ReDoS) | HIGH | Semantic | A06:2021 Vulnerable and Outdated Components |
+| <a name="rule-env-public-secret"></a>`env/public-secret` | Secret exposed via NEXT_PUBLIC_ prefix | BLOCKER | Heuristic (advisory) | A05:2021 Security Misconfiguration |
+| <a name="rule-env-secret-in-client"></a>`env/secret-in-client` | Server secret read in client-reachable code | BLOCKER | Heuristic (advisory) | A01:2021 Broken Access Control |
+| <a name="rule-headers-missing-security-headers"></a>`headers/missing-security-headers` | No security headers emitted | HIGH | Heuristic (advisory) | A05:2021 Security Misconfiguration |
+| <a name="rule-ssrf-tainted-fetch"></a>`ssrf/tainted-fetch` | Server-side request to an untrusted URL (SSRF) | HIGH | Taint (dataflow) | A10:2021 Server-Side Request Forgery |
+| <a name="rule-rls-anon-table-grant"></a>`rls/anon-table-grant` | Table granted to anon/public | MEDIUM | Semantic | A01:2021 Broken Access Control |
+| <a name="rule-rls-anon-writable"></a>`rls/anon-writable` | Anonymous role can modify or delete existing rows | HIGH | Semantic | A01:2021 Broken Access Control |
+| <a name="rule-rls-permissive-write-policy"></a>`rls/permissive-write-policy` | Write policy with an unconditional predicate | MEDIUM | Semantic | A01:2021 Broken Access Control |
+| <a name="rule-rls-policy-not-owner-scoped"></a>`rls/policy-not-owner-scoped` | RLS policy authenticates the caller but does not scope rows to them | HIGH | Semantic | A01:2021 Broken Access Control |
+| <a name="rule-rls-security-definer-search-path"></a>`rls/security-definer-search-path` | SECURITY DEFINER function without a pinned search_path | HIGH | Semantic | A01:2021 Broken Access Control |
+| <a name="rule-rls-table-without-rls"></a>`rls/table-without-rls` | Public table without Row Level Security | HIGH | Semantic | A01:2021 Broken Access Control |
+| <a name="rule-rls-unanalyzed-access-sql"></a>`rls/unanalyzed-access-sql` | Access-relevant SQL the RLS rules could not analyze (review by hand) | MEDIUM | Heuristic (advisory) | A01:2021 Broken Access Control |
+| <a name="rule-rls-write-policy-without-check"></a>`rls/write-policy-without-check` | Write policy without WITH CHECK | HIGH | Semantic | A01:2021 Broken Access Control |
+| <a name="rule-supabase-service-role-outside-admin"></a>`supabase/service-role-outside-admin` | Supabase service_role key reachable from the client/edge | BLOCKER | Heuristic (advisory) | A01:2021 Broken Access Control |
+
+A semantic SQL finding is reported at low confidence (listed, but failing CI only with `--strict`) when it
+rests on SQL that may never run as written: it is located in a script outside the migration chain, or — for
+`rls/security-definer-search-path` — later code Aegis cannot evaluate (a DO block, a routine body) may pin
+the function's search_path or drop it. The message names that script or code.
+
+### Other finding IDs
+
+Findings that are not produced by a single rule: the SQL↔code correlation, and the scanner reporting a
+file or rule it could not analyze (a coverage gap made visible instead of skipped silently).
+
+| ID | Meaning | Severity |
+|---|---|---|
+| <a name="rule-rls-exposed-table-access"></a>`rls/exposed-table-access` | Weak-RLS table queried through a non-admin Supabase client | HIGH |
+| <a name="rule-scan-analysis-error"></a>`scan/analysis-error` | File or rule could not be analyzed (a coverage gap, reported instead of skipped silently) | LOW |
+
+`rls/exposed-table-access` is reported at low confidence, naming the script, when the table is weak only
+because of SQL outside the migration chain (`archive/`, `ROLLBACK_*.sql`, `HARD_RESET.sql`): the exposure
+exists only if someone runs that script by hand.
 
 ## Dynamic confirmation (DAST · `@aegiskit/dast`)
 
@@ -67,19 +87,46 @@ SQL injection, open redirect, SSRF (out-of-band canary), missing security header
 rate-limit burst, and — with supplied test identities — auth-required and IDOR. All probes are
 non-destructive by default, off-origin requests are blocked, and a request budget bounds every run.
 
+| Probe | Detects | Severity | Mode |
+|---|---|---|---|
+| <a name="rule-dast-security-headers"></a>`dast/security-headers` | Security response header missing at runtime | HIGH | Passive |
+| <a name="rule-dast-cookie-flags"></a>`dast/cookie-flags` | Session cookie missing a security flag | MEDIUM | Passive |
+| <a name="rule-dast-error-disclosure"></a>`dast/error-disclosure` | Server leaks an internal stack trace / error detail | MEDIUM | Passive |
+| <a name="rule-dast-open-redirect"></a>`dast/open-redirect` | Open redirect to an attacker-controlled host | MEDIUM | Passive |
+| <a name="rule-dast-reflected-xss"></a>`dast/reflected-xss` | Reflected cross-site scripting | HIGH | Passive |
+| <a name="rule-dast-sql-injection"></a>`dast/sql-injection` | SQL injection (runtime-confirmed) | BLOCKER | Passive |
+| <a name="rule-dast-ssrf"></a>`dast/ssrf` | Server-side request forgery (runtime-confirmed) | HIGH | Passive |
+| <a name="rule-dast-missing-rate-limit"></a>`dast/missing-rate-limit` | No rate limit observed | MEDIUM | Passive |
+| <a name="rule-dast-auth-required"></a>`dast/auth-required` | Protected route reachable without authentication | HIGH | Active (opt-in) |
+| <a name="rule-dast-idor"></a>`dast/idor` | Insecure direct object reference (cross-identity read) | BLOCKER | Active (opt-in) |
+
 ## What Aegis deliberately does NOT detect
 
-These are out of scope **by design** (fail-secure: Aegis prefers a false negative to a false positive).
-For each, use the noted complement:
+These are out of scope **by design**: Aegis does not guess at what it cannot analyze precisely. Within its
+scope it is built to fail secure: access-relevant SQL the RLS model cannot interpret, and a statement it has
+no model for (unless its kind is on an explicit list treated as harmless), is flagged for review by
+`aegis diff` (its known gaps are listed in the [README](../README.md#what-aegis-diff-cannot-see)).
+`aegis scan` reports part of the high-severity records through `rls/unanalyzed-access-sql`. Only the diff
+reviews:
+
+- definer views, public buckets and default privileges;
+- grants to `anon` or `PUBLIC` on a single table outside `public` (except in the `auth` schema or on a
+  table these migrations leave without RLS, which `rls/anon-table-grant` reports), and `USAGE` on another
+  schema;
+- calls of a routine whose body may change access, and statements the model has no handler for
+  (`CREATE RULE`, `ALTER TABLE … INHERIT`);
+- routine renames or moves it cannot pin to one definition, and notice-level records.
+
+For each item below, use the noted complement:
 
 - **Cross-file / multi-hop data flows.** Taint analysis is intraprocedural with depth-1 helper resolution;
   a flow that crosses several modules is not tracked. → Pair with a deep SAST (Semgrep, CodeQL) for
   whole-program flows.
 - **Business-logic & workflow flaws** (price tampering, broken state machines, multi-step bypasses). No
   static tool infers intent. → Threat modeling + manual review + targeted DAST.
-- **Authorization correctness in the general case.** Aegis proves request-scoped IDOR (`authz/idor-tainted-scope`)
-  and Supabase RLS owner-scoping (`rls/*`) precisely, and flags "no visible auth check" as an advisory
-  prompt — but it cannot decide arbitrary authorization logic. → Manual review of access decisions.
+- **Authorization correctness in the general case.** Aegis detects request-scoped IDOR (`authz/idor-tainted-scope`)
+  and Supabase RLS owner-scoping gaps (`rls/*`) with high precision, and flags "no visible auth check" as an
+  advisory prompt — but it cannot decide arbitrary authorization logic. → Manual review of access decisions.
 - **Runtime-only issues** (misconfigured production headers, live auth bypass) unless you run the DAST
   probes against a deployed instance.
 - **Dependency / supply-chain CVEs and license risk.** → `npm/pnpm audit`, OSV, Socket, Dependabot.

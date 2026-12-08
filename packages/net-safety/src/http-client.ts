@@ -6,10 +6,10 @@
  * pre-confined client — it can neither widen scope nor exceed the budget.
  */
 
-import type { Budget } from '../safety/budget';
-import { checkScope, type ScopeDenyReason, type ScopePolicy } from '../safety/scope';
-import type { RequestGate } from '../scheduler/scheduler';
+import type { Budget } from './budget';
 import { type CapturedResponse, captureResponse } from './evidence';
+import type { RequestGate } from './scheduler';
+import { checkScope, type ScopeDenyReason, type ScopePolicy } from './scope';
 
 export type SafeMethod = 'GET' | 'HEAD' | 'OPTIONS' | 'TRACE';
 export type Method = SafeMethod | 'POST' | 'PUT' | 'PATCH' | 'DELETE';

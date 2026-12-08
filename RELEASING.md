@@ -38,7 +38,8 @@ bumps and CHANGELOG entries. While it stays open, nothing is on npm. The moment 
    the diff is the exact set of version bumps and changelog text that will go public.
 5. **Merge the Version PR when you want to release.** That triggers the publish:
    - `turbo run build` builds every package's `dist`,
-   - `changeset publish` publishes only the packages whose version changed,
+   - `changeset publish` publishes every non-private package whose version is not on npm yet — normally
+     exactly the ones the Version PR bumped (see [What is and isn't published](#what-is-and-isnt-published)),
    - each artifact carries **npm provenance** (a signed attestation linking it to the commit + workflow run),
    - a **CycloneDX SBOM** of the full dependency tree is uploaded as a 90-day workflow artifact.
 
@@ -46,10 +47,21 @@ That's it. Version numbers, tags, CHANGELOGs, npm dist-tags, and provenance are 
 
 ## What is and isn't published
 
-Each package is versioned independently. `apps/*` and `@aegiskit/demo` are private and never publish
-(`.changeset/config.json` `ignore`, and `"private": true`). A package only publishes when a changeset has
-bumped its version — so a brand-new package sitting at `0.0.0` will not appear on npm until its first
-changeset lands and its Version PR merges.
+Each package is versioned independently. `"private": true` packages never publish: `apps/*` (and
+`@aegiskit/demo`, also in `.changeset/config.json` `ignore`) and `@aegiskit/net-safety`.
+
+`changeset publish` publishes **every non-private package whose current version is not on npm yet** —
+whether or not a changeset bumped it. A brand-new package therefore does **not** wait for its first
+changeset: at `0.0.0` or any other version, it is attempted on the very next publish run, and under Trusted
+Publishing that attempt fails because OIDC cannot create a package (see
+[Adding a new public package](#adding-a-new-public-package)). Keep every new package `"private": true`
+until it has been bootstrapped.
+
+A publishable package must never depend at runtime on a private one — the published manifest would point
+at a package that does not exist on npm. Bundle it instead: `@aegiskit/dast` inlines `@aegiskit/net-safety`
+into its `dist` (tsup `noExternal` + `dts.resolve`, with net-safety as a devDependency).
+`packages/cli/src/workspace-integrity.test.ts` enforces this, plus the metadata every published package
+needs (`repository`, `homepage`, `bugs`, `license`, `engines`, `files`) and `workspace:*` for internal deps.
 
 ## Publishing auth — npm Trusted Publishing (OIDC, tokenless)
 
@@ -60,8 +72,8 @@ token to leak, rotate, or expire. Provenance is generated automatically.
 What makes it work:
 
 - **`id-token: write`** on the Release workflow (the sole publish credential).
-- **npm CLI ≥ 11.5.1** — the workflow runs `npm install -g npm@latest` before publishing so OIDC auth is
-  reliable regardless of the npm bundled with Node.
+- **npm CLI ≥ 11.5.1** — Node 24 already bundles it, so the workflow deliberately does **not** upgrade npm:
+  an in-place `npm install -g npm@latest` removes npm's bundled `sigstore` and breaks provenance.
 - **A Trusted Publisher on each `@aegiskit/*` package** (npmjs.com → the package → *Settings → Trusted
   Publisher*), all pointing at the same identity:
   - Organization or user: **`tomodahinata`**
@@ -70,10 +82,68 @@ What makes it work:
   - Environment: **(leave empty)**
   - Allowed action: **npm publish**
 
-Adding a **new** package to the monorepo: npm can only configure a Trusted Publisher on a package that
-already exists, so a brand-new package needs one bootstrap publish before it can go tokenless — publish
-it once (locally with your npm login, or via a temporary token), then add its Trusted Publisher and it
-joins the OIDC flow like the rest.
+### Adding a new public package
+
+npm can only configure a Trusted Publisher on a package that already exists, and OIDC cannot create one.
+So a new package needs a one-time, owner-run bootstrap publish before it can join the tokenless flow:
+
+1. Develop it with `"private": true` (see above — a public, unpublished package breaks the next release).
+2. On the branch that makes it public (drop `"private"`), **before merging**: `pnpm --filter <pkg> build`,
+   then from the package directory run `pnpm publish --access public` with your own npm login. Use
+   `pnpm publish`, not `npm publish`: only pnpm rewrites `workspace:*` and applies `publishConfig.exports`.
+   This one version has no CI provenance; every later one does.
+3. On npmjs.com → the package → *Settings → Trusted Publisher*, add the identity above.
+4. Merge the PR. From now on it releases through changesets like every other package.
+
+## Releasing the GitHub Action (`v1` tags)
+
+The Action (`action.yml` at the repo root) is consumed by tag — `uses: tomodahinata/aegis@v1` — and runs
+the `@aegiskit/cli` version recorded in `packages/cli/package.json` at the tagged commit. Changesets does
+not manage these tags (its tags look like `@aegiskit/cli@0.4.0`), so moving them is a manual owner step:
+
+1. Merge the Version PR, wait for the Release workflow to publish, and check that its run is green.
+2. Check out the commit the Release workflow published (normally `main` right after the Version PR
+   merge) and install its CLI version from npm the way the Action does — this **must** succeed:
+   ```bash
+   git switch main && git pull --ff-only
+   sha=$(git rev-parse HEAD)
+   ver=$(node -p "require('./packages/cli/package.json').version")
+   tmp=$(mktemp -d)
+   npm install --prefix "$tmp" --no-save --ignore-scripts --no-audit --no-fund "@aegiskit/cli@$ver" \
+     && node "$tmp/node_modules/@aegiskit/cli/dist/main.js" --version   # must print $ver; any error (e.g. ETARGET): stop, do not tag
+   rm -rf "$tmp"
+   ```
+   `npm view` alone is not enough: `changeset publish` publishes packages independently, so the CLI can be
+   on npm while a dependency it pins exactly (dast, policy-diff, scanner) failed.
+3. Tag that exact commit with an immutable version tag, then move the major tag to it (moving `v1` is a
+   tag force-push — the one deliberate exception, done by the owner):
+   ```bash
+   git tag -a v1.0.0 "$sha" -m "Aegis Action v1.0.0 (cli $ver)" && git push origin v1.0.0
+   git tag -fa v1 "$sha" -m "Aegis Action v1 -> v1.0.0" && git push --force origin v1
+   ```
+4. Create a GitHub Release from `v1.0.0` in the web UI and tick **Publish this Action to the GitHub
+   Marketplace** (the Marketplace listing is only offered there).
+
+**Never move `v1` before step 2 succeeds.** Every workflow pinned to `@v1` picks up the move immediately;
+if the CLI version it names does not install from npm yet, all of them fail. To roll back, move `v1` to
+the previous `v1.x.y` tag. Give every release a new `v1.x.y` tag (never re-point one); cut `v2` only for a breaking
+change to the Action's inputs or outputs.
+
+## Listing the MCP server in the MCP Registry
+
+`packages/mcp/server.json` is the registry manifest; `packages/mcp/package.json` carries the matching
+`mcpName`. The registry checks `mcpName` in the package **as published on npm**, so the order is fixed:
+
+1. Release `@aegiskit/mcp` through the Version PR. Confirm that `npm view @aegiskit/mcp@<ver> mcpName`
+   prints `io.github.tomodahinata/aegis`, and that the package installs with its pinned dependencies:
+   ```bash
+   tmp=$(mktemp -d) && npm install --prefix "$tmp" --no-save --ignore-scripts --no-audit --no-fund "@aegiskit/mcp@<ver>" && rm -rf "$tmp"   # any error: stop, do not publish to the registry
+   ```
+2. Make sure `server.json` `version` and `packages[0].version` equal that `<ver>`
+   (`packages/mcp/src/server-json.test.ts` fails on any drift).
+3. From `packages/mcp`: `mcp-publisher login github`, then `mcp-publisher publish`.
+
+`server.json` does not need to be inside the npm tarball — `mcp-publisher` reads it from the repository.
 
 ## Rollback
 
@@ -81,14 +151,30 @@ npm does not allow re-publishing a version, and unpublish is restricted (only wi
 dependents). So **fixing forward is the norm**: ship a new patch. If a published version is actively
 dangerous, use `npm deprecate @aegiskit/<pkg>@<version> "reason — upgrade to <x>"` and cut the fix.
 
+**A release that fails open is "actively dangerous".** If a version reported a real access widening or
+finding as safe, deprecate every affected version once the fixed one is on npm, so installs warn:
+
+```bash
+npm view @aegiskit/policy-diff@0.2.0 version   # the fix must resolve first
+npm deprecate @aegiskit/policy-diff@"<0.2.0" "missed some access widenings; upgrade to >=0.2.0"
+npm deprecate @aegiskit/cli@"<0.4.0" "reports some access widenings and unscannable paths as clean; upgrade to >=0.4.0"
+npm deprecate @aegiskit/mcp@"<0.2.0" "explain_policy_diff missed some access widenings; upgrade to >=0.2.0"
+```
+
+(The versions shown are the fail-open fixes in the pending changesets — confirm them in the Version PR.)
+This is an owner step: Trusted Publishing only covers `npm publish`, so `npm deprecate` needs your own npm
+login. Say exactly what was missed in the changeset too, so it lands in the CHANGELOG (the
+`@aegiskit/policy-diff` 0.2.0 entry is the model).
+
 ## Manual release (break-glass only)
 
 The automated flow above is the only supported path. If CI is down and a security fix must ship:
 
 ```bash
 pnpm verify                     # build + typecheck + test + lint must pass
-pnpm changeset version          # apply pending changesets locally
-pnpm release                    # turbo build + changeset publish (needs a valid NPM_TOKEN in env)
+pnpm version-packages           # apply pending changesets + sync packages/mcp/server.json (as CI does)
+pnpm vitest run packages/mcp/src/server-json.test.ts --project unit   # server.json matches the bump
+pnpm release                    # turbo build + changeset publish (with your own npm login; no CI token)
 ```
 
 Then push the version commit + tags through a PR. Prefer waiting for CI whenever possible — the automated

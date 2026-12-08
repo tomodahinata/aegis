@@ -8,7 +8,15 @@
 
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { allRuleIds, classifiedRuleIds, coverageMarkdown, DOC_PATH } from './coverage';
+import { docsUrlFor, ruleAnchor } from '../src/rule';
+import { catalogRuleIds } from '../src/rule-catalog';
+import {
+  allRuleIds,
+  classifiedRuleIds,
+  coverageMarkdown,
+  DOC_PATH,
+  documentedIds,
+} from './coverage';
 
 describe('coverage matrix', () => {
   it('classifies every built-in rule (no rule ships unclassified)', () => {
@@ -26,5 +34,29 @@ describe('coverage matrix', () => {
   it('matches the committed docs/coverage.md (regenerate with coverage:matrix:write)', () => {
     const onDisk = readFileSync(DOC_PATH, 'utf8');
     expect(onDisk).toBe(coverageMarkdown());
+  });
+});
+
+describe('per-rule docs anchors (docsUrlFor deep links)', () => {
+  const markdown = coverageMarkdown();
+
+  it('documents every id the scanner can emit (registries + correlation + analysis error)', () => {
+    const documented = new Set(documentedIds());
+    expect(catalogRuleIds().filter((id) => !documented.has(id))).toEqual([]);
+    expect(documented.has('rls/exposed-table-access')).toBe(true);
+    expect(documented.has('scan/analysis-error')).toBe(true);
+  });
+
+  it('gives every documented id a unique anchor', () => {
+    const anchors = documentedIds().map(ruleAnchor);
+    expect(new Set(anchors).size).toBe(anchors.length);
+  });
+
+  it('emits exactly one <a name> per documented id, matching the docsUrlFor fragment', () => {
+    for (const id of documentedIds()) {
+      const fragment = new URL(docsUrlFor(id)).hash.slice(1);
+      expect(fragment).toBe(ruleAnchor(id));
+      expect(markdown.split(`<a name="${fragment}"></a>`).length - 1).toBe(1);
+    }
   });
 });

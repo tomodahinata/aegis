@@ -1,19 +1,19 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import {
-  applyBaseline,
   buildBaseline,
-  parseBaseline,
-  type ScanResult,
   type Severity,
   serializeBaseline,
   toJson,
   toSarif,
 } from '@aegiskit/scanner';
+import { applyBaselineFile, DEFAULT_BASELINE } from '../baseline-io';
 import { EXIT, exitCodeFor } from '../exit';
 import { colorEnabled } from '../internal/colors';
 import { scanProject } from '../project-scan';
 import { renderReport } from '../reporters/pretty';
+import { findRepoRoot } from '../root';
+import { VERSION } from '../version';
 
 export type OutputFormat = 'pretty' | 'json' | 'sarif';
 
@@ -30,8 +30,6 @@ export interface ScanArgs {
   readonly updateBaseline: boolean;
 }
 
-const DEFAULT_BASELINE = 'aegis-baseline.json';
-
 export function runScan(args: ScanArgs): number {
   const result = scanProject(args.cwd, { showSuppressed: args.showSuppressed });
 
@@ -46,25 +44,16 @@ export function runScan(args: ScanArgs): number {
     return EXIT.CLEAN;
   }
 
-  // Apply an explicit baseline, or an auto-detected one in cwd.
-  const defaultPath = join(args.cwd, DEFAULT_BASELINE);
-  const baselinePath = args.baseline ?? (existsSync(defaultPath) ? defaultPath : undefined);
-  let displayed: ScanResult = result;
-  let baselinedCount = 0;
-  if (baselinePath !== undefined) {
-    const applied = applyBaseline(
-      result,
-      parseBaseline(readFileSync(baselinePath, 'utf8')),
-      args.cwd,
-    );
-    displayed = { ...result, findings: applied.findings };
-    baselinedCount = applied.baselinedCount;
-  }
+  // Apply an explicit baseline, or an auto-detected one in cwd (shared with `ci`).
+  const { result: displayed, baselinedCount } = applyBaselineFile(result, args.cwd, args.baseline);
 
   if (args.format === 'json') {
-    process.stdout.write(`${toJson(displayed)}\n`);
+    process.stdout.write(`${toJson(displayed, { scanRoot: args.cwd, toolVersion: VERSION })}\n`);
   } else if (args.format === 'sarif') {
-    process.stdout.write(`${toSarif(displayed)}\n`);
+    const srcRoot = findRepoRoot(args.cwd) ?? args.cwd;
+    process.stdout.write(
+      `${toSarif(displayed, { scanRoot: args.cwd, srcRoot, toolVersion: VERSION })}\n`,
+    );
   } else {
     process.stdout.write(
       renderReport(displayed, {

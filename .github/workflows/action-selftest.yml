@@ -1,0 +1,138 @@
+name: Action self-test
+
+# Runs the composite Action from this checkout (`uses: ./`) against the scanner fixtures, so a broken
+# action.yml (inputs, quoting, exit-code mapping, SARIF paths) fails here before a tag ever points at it.
+# The CLI comes from this checkout's build via `cli-path` — no npm install, so it tests unreleased code.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: action-selftest-${{ github.ref }}
+  cancel-in-progress: true
+
+# Least privilege: read-only. The policy-diff path (a pull_request base, pull-requests: write) is not
+# exercised here; the diff, comment and enforce steps' bash (verdict parsing, stderr fencing, trust tokens,
+# the author-scoped sticky comment against a stub gh, the gate) is run by
+# packages/cli/src/action-contract.test.ts instead.
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    name: action.yml (uses ./ on the fixtures)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: ./.github/actions/setup
+      - name: Build the CLI and its workspace dependencies
+        run: pnpm --filter '@aegiskit/cli...' build
+
+      - name: Good fixtures pass
+        id: good
+        uses: ./
+        with:
+          cli-path: packages/cli/dist/main.js
+          working-directory: packages/scanner/fixtures/good
+          sarif-file: ${{ runner.temp }}/good.sarif
+      - name: Assert the good run's outputs
+        env:
+          SARIF: ${{ steps.good.outputs.sarif-file }}
+          CLI_VERSION: ${{ steps.good.outputs.cli-version }}
+        run: |
+          set -euo pipefail
+          expected=$(node -p 'require("./packages/cli/package.json").version')
+          [ "$CLI_VERSION" = "$expected" ] || { echo "::error::cli-version output '$CLI_VERSION' != $expected"; exit 1; }
+          node -e '
+            const doc = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+            const run = doc.runs[0];
+            if (run.tool.driver.version !== process.argv[2]) throw new Error("driver.version mismatch");
+            if (!run.originalUriBaseIds?.["%SRCROOT%"]) throw new Error("missing %SRCROOT% base");
+          ' "$SARIF" "$expected"
+
+      - name: Vulnerable fixtures fail
+        id: vuln
+        continue-on-error: true
+        uses: ./
+        with:
+          cli-path: packages/cli/dist/main.js
+          working-directory: packages/scanner/fixtures/vuln
+          sarif-file: ${{ runner.temp }}/vuln.sarif
+          # The fixtures are vulnerable on purpose; annotating them would flag every PR in this repo.
+          annotations: 'false'
+      - name: Assert the vulnerable run failed with repo-relative SARIF
+        env:
+          OUTCOME: ${{ steps.vuln.outcome }}
+          SARIF: ${{ runner.temp }}/vuln.sarif
+        run: |
+          set -euo pipefail
+          [ "$OUTCOME" = 'failure' ] || { echo "::error::expected the vulnerable run to fail, got '$OUTCOME'"; exit 1; }
+          node -e '
+            const doc = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+            const results = doc.runs[0].results;
+            if (results.length === 0) throw new Error("expected findings");
+            for (const r of results) {
+              const loc = r.locations[0].physicalLocation.artifactLocation;
+              if (loc.uriBaseId !== "%SRCROOT%" || !loc.uri.startsWith("packages/scanner/fixtures/vuln/")) {
+                throw new Error("not repo-relative: " + JSON.stringify(loc));
+              }
+              if (!r.partialFingerprints["aegisFingerprint/v2"]) throw new Error("missing aegisFingerprint/v2");
+            }
+          ' "$SARIF"
+
+      - name: Prepare an empty project
+        run: mkdir -p "$RUNNER_TEMP/empty"
+      - name: An empty project fails by default
+        id: empty
+        continue-on-error: true
+        uses: ./
+        with:
+          cli-path: packages/cli/dist/main.js
+          working-directory: ${{ runner.temp }}/empty
+      - name: An empty project passes with allow-empty
+        id: empty-allowed
+        uses: ./
+        with:
+          cli-path: packages/cli/dist/main.js
+          working-directory: ${{ runner.temp }}/empty
+          allow-empty: 'true'
+      - name: Assert the empty-project contract
+        env:
+          OUTCOME: ${{ steps.empty.outcome }}
+          # The failed run wrote no SARIF, so it must not name one (upload-sarif would fail on it).
+          FAILED_SARIF: ${{ steps.empty.outputs.sarif-file }}
+          SARIF: ${{ steps.empty-allowed.outputs.sarif-file }}
+        run: |
+          set -euo pipefail
+          [ "$OUTCOME" = 'failure' ] || { echo "::error::an empty project must fail without allow-empty (got '$OUTCOME')"; exit 1; }
+          [ -z "$FAILED_SARIF" ] || { echo "::error::sarif-file must be empty when no SARIF was written (got '$FAILED_SARIF')"; exit 1; }
+          node -e '
+            const doc = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+            if (doc.runs[0].results.length !== 0) throw new Error("expected an empty SARIF");
+          ' "$SARIF"
+
+      # The Action passes flags an older CLI rejects; such a CLI must be refused up front with a clear
+      # error, not installed. The check runs before npm, so this leg needs no network or published 0.4.0.
+      - name: A CLI older than the Action's minimum is refused
+        id: old-cli
+        continue-on-error: true
+        uses: ./
+        with:
+          cli-version: '0.3.0'
+          working-directory: packages/scanner/fixtures/good
+          sarif-file: ${{ runner.temp }}/old-cli.sarif
+      - name: Assert the old CLI was refused before it ran
+        env:
+          OUTCOME: ${{ steps.old-cli.outcome }}
+          CLI_VERSION: ${{ steps.old-cli.outputs.cli-version }}
+        run: |
+          set -euo pipefail
+          [ "$OUTCOME" = 'failure' ] || { echo "::error::cli-version 0.3.0 must be refused (got '$OUTCOME')"; exit 1; }
+          [ -z "$CLI_VERSION" ] || { echo "::error::a refused CLI must not be installed (got '$CLI_VERSION')"; exit 1; }
+          [ ! -e "$RUNNER_TEMP/old-cli.sarif" ] || { echo "::error::a refused CLI must not have scanned"; exit 1; }

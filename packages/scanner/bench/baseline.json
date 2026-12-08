@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "overall": {
-    "tp": 33,
+    "tp": 41,
     "fp": 0,
     "fn": 0,
     "precision": 1,
@@ -175,7 +175,7 @@
       "f1": 1
     },
     "rls/anon-table-grant": {
-      "tp": 1,
+      "tp": 2,
       "fp": 0,
       "fn": 0,
       "precision": 1,
@@ -183,7 +183,7 @@
       "f1": 1
     },
     "rls/permissive-write-policy": {
-      "tp": 1,
+      "tp": 2,
       "fp": 0,
       "fn": 0,
       "precision": 1,
@@ -199,7 +199,7 @@
       "f1": 1
     },
     "rls/security-definer-search-path": {
-      "tp": 1,
+      "tp": 2,
       "fp": 0,
       "fn": 0,
       "precision": 1,
@@ -207,7 +207,15 @@
       "f1": 1
     },
     "rls/table-without-rls": {
-      "tp": 1,
+      "tp": 4,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1,
+      "recall": 1,
+      "f1": 1
+    },
+    "rls/unanalyzed-access-sql": {
+      "tp": 2,
       "fp": 0,
       "fn": 0,
       "precision": 1,
@@ -274,7 +282,7 @@
   "falseNegatives": [],
   "falsePositives": [],
   "corpus": {
-    "vulnDirs": 28,
-    "goodDirs": 39
+    "vulnDirs": 36,
+    "goodDirs": 40
   }
 }

@@ -4,6 +4,7 @@ import { type AutoFix, type Finding, planFileFixes, scan } from '@aegiskit/scann
 import { defaultAliases, discoverFiles } from '../discover';
 import { EXIT } from '../exit';
 import { colorEnabled } from '../internal/colors';
+import { readRegularFile } from '../read-file';
 import {
   buildPlan,
   miniDiff,
@@ -35,7 +36,12 @@ export interface FixArgs {
 export function runFix(args: FixArgs): number {
   const files = discoverFiles(args.cwd);
   const aliases = defaultAliases(args.cwd);
-  const result = scan({ files, ...(aliases ? { aliases } : {}), computeFixes: true });
+  const result = scan({
+    files,
+    readFile: readRegularFile,
+    ...(aliases ? { aliases } : {}),
+    computeFixes: true,
+  });
   const findings = result.findings.filter((f) => args.rule === undefined || f.ruleId === args.rule);
 
   // 1. In-file auto-fixes, composed per file (so multiple fixes in one file resolve together).

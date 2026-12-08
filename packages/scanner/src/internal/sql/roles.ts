@@ -21,3 +21,6 @@ export const PRIVILEGED_ROLES: ReadonlySet<string> = new Set([
 /** True when the role list is non-empty and every entry is a privileged (untrusted-unreachable) role. */
 export const appliesOnlyToPrivilegedRoles = (roles: readonly string[]): boolean =>
   roles.length > 0 && roles.every((role) => PRIVILEGED_ROLES.has(role));
+
+/** Roles an API caller holds: `anon`, `authenticated`, and `public` (every role). */
+export const API_ROLES: ReadonlySet<string> = new Set(['anon', 'authenticated', 'public']);
