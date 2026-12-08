@@ -82,6 +82,12 @@ What makes it work:
   - Environment: **(leave empty)**
   - Allowed action: **npm publish**
 
+A Trusted Publisher [expires](https://docs.npmjs.com/trusted-publishers) unless it publishes within **2 days** of
+its creation, and npm does not check its fields when you save it. Either way the publish fails with `ENEEDAUTH`
+(2026-12-09: on all 11 packages, whose publishers dated from July and had never been used). To recover, delete
+the entry and add it again (or `npm trust list` / `revoke` / `github … --allow-publish`, npm ≥ 11.15, with 2FA), then
+re-run the failed Release job. Nothing needs a new version.
+
 ### Adding a new public package
 
 npm can only configure a Trusted Publisher on a package that already exists, and OIDC cannot create one.
@@ -114,7 +120,8 @@ not manage these tags (its tags look like `@aegiskit/cli@0.4.0`), so moving them
    rm -rf "$tmp"
    ```
    `npm view` alone is not enough: `changeset publish` publishes packages independently, so the CLI can be
-   on npm while a dependency it pins exactly (dast, policy-diff, scanner) failed.
+   on npm while a dependency it pins exactly (dast, policy-diff, scanner) failed. npm can also take several minutes to
+   serve a new version (about 6 on 2026-12-09): after an ETARGET, wait and try again.
 3. Tag that exact commit with an immutable version tag, then move the major tag to it (moving `v1` is a
    tag force-push — the one deliberate exception, done by the owner):
    ```bash
