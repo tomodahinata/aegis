@@ -160,3 +160,23 @@ jobs:
           [ "$OUTCOME" = 'failure' ] || { echo "::error::cli-version 0.3.0 must be refused (got '$OUTCOME')"; exit 1; }
           [ -z "$CLI_VERSION" ] || { echo "::error::a refused CLI must not be installed (got '$CLI_VERSION')"; exit 1; }
           [ ! -e "$RUNNER_TEMP/old-cli.sarif" ] || { echo "::error::a refused CLI must not have scanned"; exit 1; }
+
+      # Last: the node-version input runs actions/setup-node, which changes PATH for every later step.
+      - name: The node-version input sets up that Node
+        id: node-version
+        uses: ./
+        with:
+          node-version: '22'
+          cli-path: packages/cli/dist/main.js
+          working-directory: packages/scanner/fixtures/good
+          sarif-file: ${{ runner.temp }}/node-version.sarif
+      - name: Assert the Action ran on the Node it set up
+        env:
+          SARIF: ${{ steps.node-version.outputs.sarif-file }}
+        run: |
+          set -euo pipefail
+          case "$(node --version)" in
+            v22.*) ;;
+            *) echo "::error::node-version '22' left $(node --version) on PATH"; exit 1 ;;
+          esac
+          [ -s "$SARIF" ] || { echo "::error::the run with node-version wrote no SARIF"; exit 1; }

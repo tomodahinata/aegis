@@ -30,9 +30,12 @@ updates:
       prefix-development: "chore(deps-dev)"
 
   # Keep the SHA-pinned actions fresh: Dependabot bumps the pinned SHA *and* the `# vX.Y.Z` comment.
-  # Pin for safety, Dependabot for freshness — including the local composite at .github/actions/setup.
+  # Pin for safety, Dependabot for freshness. `/` covers only .github/workflows and the root action.yml, so
+  # the local composites (.github/actions/setup) are listed too: #51 bumped setup-node everywhere but there.
   - package-ecosystem: github-actions
-    directory: /
+    directories:
+      - /
+      - /.github/actions/*
     schedule:
       interval: weekly
       day: monday
@@ -40,5 +43,10 @@ updates:
     groups:
       actions:
         update-types: [minor, patch]
+      # A major moves an action in every directory in ONE pull request (the default is one per directory),
+      # so a pin is never left behind in one of them.
+      actions-major:
+        update-types: [major]
+        group-by: dependency-name
     commit-message:
       prefix: "ci"
