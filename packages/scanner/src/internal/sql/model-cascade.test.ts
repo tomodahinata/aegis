@@ -144,12 +144,39 @@ describe('a CASCADE drop of what a RESTRICTIVE policy depends on is reviewed at 
         'alter table public.docs rename column org to o1; alter table public.docs rename o1 to org_id;',
         'alter table public.docs drop column org_id cascade;',
       ],
+      // A routine's earlier names are kept apart from a relation's (`schema.name()`).
+      [
+        BY_ROUTINE,
+        'alter function public.in_org(uuid) rename to in_org2;',
+        'drop function public.in_org2(uuid) cascade;',
+      ],
+      [
+        BY_ROUTINE,
+        'alter routine public.in_org(uuid) rename to in_org2;',
+        'drop routine public.in_org2 cascade;',
+      ],
+      [
+        BY_ROUTINE,
+        'create schema private; alter function public.in_org(uuid) set schema private;',
+        'drop function private.in_org(uuid) cascade;',
+      ],
     ] as const) {
       const before = model(base, rename);
       const after = model(base, rename, drop);
       expect(records(before), rename).toEqual([]);
       expectReview(after, `${rename} ${drop}`);
     }
+  });
+
+  it('CONTROL a view renamed to a routine’s name is not that routine: dropping the routine reaches no policy that reads the view', () => {
+    const base = `${DOCS} create view public.f with (security_invoker = true) as select 1 as x;
+      create function public.g() returns boolean language sql stable as $$ select true $$;
+      create policy "org_only" on public.docs as restrictive for select to authenticated
+        using (exists (select 1 from public.f));
+      alter view public.f rename to g;`;
+    const after = model(base, 'drop function public.g() cascade;');
+    expect(records(after)).toEqual([]);
+    expect(policyNames(after)).toEqual(BOTH);
   });
 
   it('keeps a policy whose text merely holds the dropped name, so its real removal still shows', () => {

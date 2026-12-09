@@ -76,7 +76,7 @@ inputs:
     required: false
     default: ''
   cli-version:
-    description: 'Exact @aegiskit/cli version to run; this Action ref needs 0.4.0 or later (older CLIs reject flags it passes; 0.4.0 itself misses some widenings, see the README). Empty = the version released with this Action ref (pin the Action to a tag or SHA).'
+    description: 'Exact @aegiskit/cli version to run; this Action ref needs 0.4.0 or later (older CLIs reject flags it passes; 0.4.0 and 0.5.0 miss some widenings, see the README). Empty = the version released with this Action ref (pin the Action to a tag or SHA).'
     required: false
     default: ''
   cli-path:

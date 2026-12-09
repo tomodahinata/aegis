@@ -103,10 +103,24 @@ summarizeDeltas(deltas).conclusion; // 'no-change' | 'neutral' | 'attention' | '
   the table grant, so extending it to the table or to more columns is reported. A grant on a table is silent
   only where the role itself certainly holds it; one that only `PUBLIC` holds is reported. The same grant
   given again on a view is a review, because the model does not follow whether the view was re-created.
+- **Views that run with their owner's rights** (no `security_invoker`, and every materialized view) bypass
+  the RLS of the tables behind them, for reads and, when PostgreSQL can update the view, for writes. A new
+  `GRANT` of `SELECT`, `INSERT`, `UPDATE` or `DELETE` on such a view the base already has, to `anon`,
+  `authenticated` or `PUBLIC`, by name or schema-wide, is a high-severity widening (only `SELECT` on a
+  materialized view), unless the role already held that privilege there. The view is followed through a rename.
+  A view an `ALTER` in a `DO` block, a routine body or SQL outside the migration chain may make run with its
+  owner's rights counts as one, and so does a view such SQL creates. A schema-wide grant that may reach one
+  (a `DROP … CASCADE` may have dropped it, SQL the replay does not follow may have revoked it, or only SQL
+  outside the chain creates it) is high too.
+  A new view is itself reviewed at high, so a grant on it stays a notice. A check option removed or loosened
+  on such a view is a high review: rows outside the view can then be written through it. `TRUNCATE` on a view
+  is not reported as a bypass (PostgreSQL cannot truncate a view); `TRIGGER` is, except on a materialized
+  view, which can have no trigger (when the relation is certainly still that view).
 - **Schema-wide grants** (`GRANT … ON ALL TABLES IN SCHEMA public`) are compared by the tables they
   reached when they ran. The first one for a role is always reported. Running one again is reported for each
-  existing table it newly reaches, and is otherwise one notice: it also reaches views and tables the model
-  does not list.
+  existing table, and each view in `public` that runs with its owner's rights and that the base already
+  has, that it newly reaches (at the severity the views bullet above gives). Otherwise it is one notice,
+  since it also reaches views that run as the caller, and views and tables the migrations do not create.
 - **`USAGE` on schema `public`** granted back to an API role after a revoke is a widening, since every grant
   in the schema takes effect again. It is high when that brings back every row of a table, or `TRUNCATE` or
   `TRIGGER`, which RLS does not filter. The redundant `GRANT USAGE` of a baseline is silent.
@@ -135,13 +149,17 @@ summarizeDeltas(deltas).conclusion; // 'no-change' | 'neutral' | 'attention' | '
     later in path order creates (a dropped RESTRICTIVE policy, a replaced helper function, `GRANT USAGE ON
     SCHEMA`).
   - `GRANT … ON PARAMETER`, and grants on foreign servers, foreign data wrappers and large objects.
-- **Soundness oracle.** [`bench/oracle`](./bench/oracle) applies a fixed corpus of 344 migration pairs to
-  a real PostgreSQL engine (PGlite) in two Supabase grant postures and fails if any measured widening is
-  reported as `no-change` or `neutral` (currently zero). 22 of the 259 widening cases are reported only at
-  notice severity (`attention`); that list is pinned, so a new one fails the test. The corpus holds known
-  patterns; it does not cover patterns outside it. Version 0.1.0 (used by `@aegiskit/cli` 0.3.0 and
-  earlier, the Action, and `@aegiskit/mcp` 0.1.0) reported 198 of the 254 the corpus then
-  held as `no-change` or `neutral`; the patterns are listed under 0.2.0 in the [changelog](./CHANGELOG.md).
+- **Soundness oracle.** [`bench/oracle`](./bench/oracle) applies a fixed corpus of 378 migration pairs to
+  a real PostgreSQL engine (PGlite) in two Supabase grant postures, measures reads and writes (also
+  through updatable views), and fails if any measured widening is reported as `no-change` or `neutral`
+  (currently zero). 21 of the 288 widening cases are reported only at notice severity (`attention`); that
+  list is pinned, so a new one fails the test. The corpus holds known patterns; it does not cover patterns
+  outside it. Version 0.1.0 (used by `@aegiskit/cli` 0.3.0 and earlier, the Action, and `@aegiskit/mcp`
+  0.1.0) reported 198 of the 254 the corpus then held as `no-change` or `neutral`; the patterns are listed
+  under 0.2.0 in the [changelog](./CHANGELOG.md). Version 0.3.0 (used by `@aegiskit/cli` 0.5.0, Action
+  v1.1.0 and `@aegiskit/mcp` 0.3.0) concluded 7 of the 29 widening view cases the corpus gained as
+  `no-change`, 1 as `neutral` and 18 as `attention`: a check option removed or loosened on a view without
+  `security_invoker`, and a `GRANT` on such a view; see 0.4.0 in the changelog.
 
 ## Honest scope
 

@@ -206,7 +206,8 @@ describe('diffAccess — behavioral details', () => {
     ];
     const base = files('origin/main:', ...history);
     expect(diffAccess(base, files('', ...history, 'select 1;'))).toEqual([]);
-    expect(diffAccess(base, files('', ...history, grant)).map((d) => d.table)).toEqual(['*']);
+    // Run again, it newly reaches the view, which runs with its owner's rights: the delta names the view.
+    expect(diffAccess(base, files('', ...history, grant)).map((d) => d.table)).toEqual(['v']);
   });
 
   it('carries per-(role, command) transitions as evidence on policy deltas', () => {

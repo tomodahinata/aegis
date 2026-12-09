@@ -104,6 +104,20 @@ describe('A: a DO block the replay cannot inline fails closed', () => {
       'procedural-statement:notice',
     ]);
     expect(net(elseWrap(`alter view public.v set (security_invoker = 'on')`))).toEqual([]);
+    expect(net(elseWrap('alter view private.v reset (check_option)'))).toEqual([
+      'procedural-statement:notice',
+    ]);
+  });
+
+  it.each(
+    WRAPS,
+  )('an option list it cannot read counts as a change (fail closed) (%s)', (_how, wrap) => {
+    for (const stmt of [
+      'alter view public.v reset (check_option',
+      'alter view public.v set (security_invoker = false',
+    ]) {
+      expect(net(wrap(stmt)), stmt).toEqual(['procedural-statement:high']);
+    }
   });
 
   it('the security_invoker option inside an EXECUTE string is read too', () => {

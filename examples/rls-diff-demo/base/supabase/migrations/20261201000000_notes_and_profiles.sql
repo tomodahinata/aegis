@@ -1,5 +1,5 @@
 -- A small notes app: every signed-in user owns their notes and their profile.
--- Supabase no longer grants table access to anon/authenticated automatically, so the
+-- Not every Supabase project grants new tables to anon/authenticated automatically, so the
 -- grants below are explicit; RLS then narrows them to the owner's rows.
 
 create table public.profiles (

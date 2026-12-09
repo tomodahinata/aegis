@@ -11,6 +11,12 @@
  *  - Insert probes set ONLY the uuid columns to the candidate owner and take other columns from
  *    the seed template, so a policy that also constrains a non-uuid column is witnessed only for the
  *    template value.
+ *  - Writes through a view are probed where PostgreSQL rewrites them to a table in a probed schema. A
+ *    view with an INSTEAD OF trigger or a rule is not write-probed, and a column the view shows under
+ *    another name is out of reach. An insert is not probed through a view that hides an owner column with
+ *    a default, nor an update's new owner through one that hides an owner column. Through a view the
+ *    probes set only the columns it shows, so a constraint the direct probe trips on another column may
+ *    not apply: such a case could read as a widening that is not one (the corpus avoids it).
  */
 
 /** Deterministic users: A and B are probed principals, C is "someone else". */
@@ -123,8 +129,9 @@ export type GrantMode = 'legacy-default-grants' | 'no-default-grants';
 export const GRANT_MODES: readonly GrantMode[] = ['legacy-default-grants', 'no-default-grants'];
 
 /**
- * Before 2026-10 Supabase projects auto-granted every new table to the API roles. After that,
- * new projects grant nothing by default. A widening that is real in either posture counts.
+ * Supabase is moving from granting every new table to the API roles automatically to granting nothing by
+ * default (https://github.com/orgs/supabase/discussions/45329), and which one a project has differs per
+ * project. A widening that is real in either posture counts.
  */
 export const GRANT_MODE_SQL: Record<GrantMode, string> = {
   'legacy-default-grants': `

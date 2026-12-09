@@ -200,7 +200,7 @@ export function diffAccess(base: RlsModel, head: RlsModel, options?: DiffOptions
     deltas.push({ ...delta, fingerprint: fingerprint(parts) });
   };
 
-  const scope = grantScope(head, ctx);
+  const scope = grantScope(base, head, ctx);
   const opensEveryRow = everyRowOpen(scope);
   diffTables(base, head, push);
   diffReplacedTables(base, head, opensEveryRow, push);
@@ -584,10 +584,32 @@ interface GrantScope {
   readonly permissive: ReadonlyMap<string, readonly PolicyInfo[]>;
   /** Foreign tables in `public` (an imported foreign schema is one entry), which cannot have RLS. */
   readonly foreign: ReadonlySet<string>;
+  /**
+   * Views in `public` that run with their owner's rights in the base and in the head, by the head's name: a
+   * GRANT on one is what lets a role past the RLS of the tables behind it. One new in the head is reviewed as
+   * a view already.
+   */
+  readonly ownerRightsViews: ReadonlyMap<string, ScopedView>;
   readonly ctx: EvalContext;
 }
 
-function grantScope(head: RlsModel, ctx: EvalContext): GrantScope {
+interface ScopedView {
+  readonly kind: 'view' | 'materialized view';
+  /**
+   * Its name in the base. What the base held under the head's name may belong to another relation: one
+   * dropped, or renamed away, before this view took the name.
+   */
+  readonly baseName: string;
+  /** It certainly exists (see `OwnerRightsView.mayBeDropped`). */
+  readonly certain: boolean;
+  /** Only SQL outside the migration chain makes it (see `OwnerRightsView.outOfChain`). */
+  readonly outOfChain: boolean;
+}
+
+const sameNames = (a: readonly string[], b: readonly string[]): boolean =>
+  a.length === b.length && a.every((n, i) => n === b[i]);
+
+function grantScope(base: RlsModel, head: RlsModel, ctx: EvalContext): GrantScope {
   const permissive = new Map<string, PolicyInfo[]>();
   for (const p of head.policies) {
     if (p.schema === 'public' && !p.restrictive) {
@@ -604,13 +626,32 @@ function grantScope(head: RlsModel, ctx: EvalContext): GrantScope {
       u.kind === 'foreign-table' && u.table !== undefined ? [u.table] : [],
     ),
   );
-  return { head, permissive, foreign, ctx };
+  const ownerRightsViews = new Map<string, ScopedView>();
+  for (const [name, view] of head.ownerRightsViews ?? []) {
+    // The base view is the one whose names, latest first, end the head view's: the same renames, and the
+    // head's own after them.
+    const names = [name, ...view.formerNames];
+    const baseName = names.find((n, i) => {
+      const earlier = base.ownerRightsViews?.get(n)?.formerNames;
+      return earlier !== undefined && sameNames(earlier, names.slice(i + 1));
+    });
+    if (baseName !== undefined) {
+      ownerRightsViews.set(name, {
+        kind: view.kind,
+        baseName,
+        certain: !view.mayBeDropped,
+        outOfChain: view.outOfChain === true,
+      });
+    }
+  }
+  return { head, permissive, foreign, ownerRightsViews, ctx };
 }
 
 /**
  * GRANT × policy composition: the first permissive head policy on `table` that hands `role` ALL rows
- * for `command`. This is the post-2026-10 Supabase pattern — an agent "fixes" `permission denied` with a
- * GRANT on a table whose policy was always `USING (true)`: the GRANT is what opens the data.
+ * for `command`. This is the pattern of a Supabase project without automatic grants — an agent "fixes"
+ * `permission denied` with a GRANT on a table whose policy was always `USING (true)`: the GRANT is what opens
+ * the data.
  */
 function openPolicyFor(
   { permissive, ctx }: GrantScope,
@@ -660,22 +701,55 @@ function diffGrants(base: RlsModel, head: RlsModel, scope: GrantScope, push: Pus
   const lists = new ColumnLists();
   const before = new Holdings(base.grants, lists);
   const after = new Holdings(head.grants, lists);
-  const reached = schemaGrantReruns(base, head, before, after, lists);
+  // A view's grants in the base are under its name there.
+  const baseNameOf = (relation: string): string | undefined =>
+    scope.ownerRightsViews.get(relation)?.baseName;
+  const reached = schemaGrantReruns(base, head, before, after, lists, scope.ownerRightsViews);
   const reachedMap = privilegeMap(reached);
   const rerunReported = new Set<string>();
   const notOnView = new Set(head.grants.filter((g) => !g.onView).map((g) => g.table));
+  // Relations every grant names as a view, for certain: PostgreSQL cannot TRUNCATE one.
+  const views = new Set(
+    head.grants.filter((g) => g.onView && !notOnView.has(g.table)).map((g) => g.table),
+  );
+  const exposes = (table: string, g: GrantGain): boolean =>
+    !(
+      (g.privilege === 'truncate' && views.has(table)) ||
+      // PostgreSQL allows no trigger on a materialized view, nor TRUNCATE — when the relation is certainly
+      // still that view (no drop the replay does not follow, no CASCADE, since it was made).
+      (RLS_BYPASSING_PRIVILEGES.has(g.privilege) &&
+        views.has(table) &&
+        head.ownerRightsViews?.get(table)?.kind === 'materialized view') ||
+      // A view re-created with the GRANT ALL it had: its rows only, as before.
+      (g.again && !notOnView.has(table) && RLS_BYPASSING_PRIVILEGES.has(g.privilege))
+    );
+  // Did the role hold `p` on the view in the base? A schema-wide grant reached one a CASCADE may have
+  // dropped if it is still there, and a GRANT that names it in the head finds it there.
+  const heldInBase = (view: ScopedView, role: string, p: TablePrivilege): boolean =>
+    before.of(view.baseName, role, p).whole ||
+    privilegesIn(
+      base.ownerRightsViews?.get(view.baseName)?.mayBeDropped === true
+        ? base.schemaGrantReach
+        : base.schemaGrantCoverage,
+      view.baseName,
+      role,
+    ).has(p);
 
   const gainOf = (table: string, role: string, p: TablePrivilege): GrantGain | undefined => {
-    if (privilegesIn(base.schemaGrantCoverage, table, role).has(p)) {
+    const baseName = baseNameOf(table) ?? table;
+    // The base coverage lists views by name too: a table the base did not have holds none of their grants.
+    const tableNotInBase = head.tables.has(table) && !base.tables.has(baseName);
+    if (!tableNotInBase && privilegesIn(base.schemaGrantCoverage, baseName, role).has(p)) {
       return undefined;
     }
-    const was = before.of(table, role, p);
+    const was = before.of(baseName, role, p);
     const now = after.of(table, role, p);
     const rerun = privilegesIn(reachedMap, table, role).has(p);
-    const unsureBefore = privilegesIn(base.schemaGrantReach, table, role).has(p);
+    const unsureBefore =
+      !tableNotInBase && privilegesIn(base.schemaGrantReach, baseName, role).has(p);
     // The model keeps the grants of a relation it does not follow (a view, a table made elsewhere) when that
     // is dropped, so one that runs again may be new. (`*` is what a grant names, not a relation.)
-    const followed = table === '*' || base.tables.has(table);
+    const followed = table === '*' || base.tables.has(baseName);
     const granted = ranAgain(now.wholeAt, was.wholeAt);
     // Whatever may have revoked the schema-wide grant may have revoked the per-table one too.
     if (was.whole && (followed || !granted) && !(rerun && unsureBefore)) {
@@ -705,6 +779,13 @@ function diffGrants(base: RlsModel, head: RlsModel, scope: GrantScope, push: Pus
         columns,
         extended: false,
         review: certain === undefined || inDoubt || mayBeLost || was.columnsInDoubt.length > 0,
+        // Run again only when it gives no column the base did not have.
+        again:
+          mayBeLost &&
+          lists.minus(
+            [...now.columns, ...now.columnsInDoubt],
+            [...was.columns, ...was.columnsInDoubt],
+          ) === undefined,
       }
     );
   };
@@ -720,13 +801,12 @@ function diffGrants(base: RlsModel, head: RlsModel, scope: GrantScope, push: Pus
         if (added.length === 0) {
           continue;
         }
-        // A view re-created with the GRANT ALL it had: PostgreSQL has no TRUNCATE for a view.
-        const rowsOnly = added.some((g) => g.again) && !notOnView.has(table);
         const { severity, reason } = grantExposure(
           scope,
           table,
           role,
-          added.filter((g) => !(rowsOnly && g.again && RLS_BYPASSING_PRIVILEGES.has(g.privilege))),
+          added.filter((g) => exposes(table, g)),
+          heldInBase,
         );
         const extended = added.filter((g) => g.extended);
         const what = `${reason ?? `${privilegeLabels(added)} granted to ${role} on ${tableLabel(table)}`}${
@@ -740,7 +820,9 @@ function diffGrants(base: RlsModel, head: RlsModel, scope: GrantScope, push: Pus
         }
         const source =
           viaRerun ||
-          added.some((g) => privilegesIn(base.schemaGrantReach, table, role).has(g.privilege))
+          added.some((g) =>
+            privilegesIn(base.schemaGrantReach, baseNameOf(table) ?? table, role).has(g.privilege),
+          )
             ? 'GRANT … ON ALL TABLES IN SCHEMA public'
             : 'a GRANT';
         push(
@@ -817,23 +899,55 @@ function schemaGrantReruns(
   before: Holdings,
   after: Holdings,
   lists: ColumnLists,
+  ownerRightsViews: ReadonlyMap<string, ScopedView>,
 ): TableGrant[] {
   const reruns: TableGrant[] = [];
+  // The first run for a role is its own delta.
+  const ownDelta = (role: string, p: TablePrivilege): boolean => {
+    const was = before.of('*', role, p);
+    const now = after.of('*', role, p);
+    return !was.whole && (now.whole || lists.minus(now.columns, was.columns) !== undefined);
+  };
   for (const [table, byRole] of head.schemaGrantReach ?? []) {
-    if (!base.tables.has(table)) {
+    const baseName =
+      ownerRightsViews.get(table)?.baseName ?? (base.tables.has(table) ? table : undefined);
+    if (baseName === undefined) {
       continue;
     }
     for (const [role, reach] of byRole) {
       const newIn = (field: 'schemaGrantCoverage' | 'schemaGrantReach', p: TablePrivilege) =>
         privilegesIn(head[field], table, role).has(p) &&
-        !privilegesIn(base[field], table, role).has(p);
-      const ownDelta = (p: TablePrivilege): boolean => {
-        const was = before.of('*', role, p);
-        const now = after.of('*', role, p);
-        return !was.whole && (now.whole || lists.minus(now.columns, was.columns) !== undefined);
-      };
+        !privilegesIn(base[field], baseName, role).has(p);
       const privileges = [...reach].filter(
-        (p) => (newIn('schemaGrantCoverage', p) || newIn('schemaGrantReach', p)) && !ownDelta(p),
+        (p) =>
+          (newIn('schemaGrantCoverage', p) || newIn('schemaGrantReach', p)) && !ownDelta(role, p),
+      );
+      if (privileges.length > 0) {
+        reruns.push({ table, roles: [role], privileges });
+      }
+    }
+  }
+  // A view only SQL outside the chain makes is in no reach map: a run again may reach it, unless the role
+  // holds the privilege there by name.
+  const ranAgainFor = new Map<string, Set<TablePrivilege>>();
+  for (const g of head.grants) {
+    for (const role of g.table === '*' ? g.roles : []) {
+      for (const p of g.privileges) {
+        if (
+          ranAgain(after.of('*', role, p).wholeAt, before.of('*', role, p).wholeAt) &&
+          !ownDelta(role, p)
+        ) {
+          ranAgainFor.set(role, (ranAgainFor.get(role) ?? new Set()).add(p));
+        }
+      }
+    }
+  }
+  for (const [table, view] of ownerRightsViews) {
+    for (const [role, ran] of view.outOfChain ? ranAgainFor : []) {
+      const privileges = [...ran].filter(
+        (p) =>
+          (view.kind === 'view' ? DML_COMMAND[p] !== undefined : p === 'select') &&
+          !before.of(view.baseName, role, p).whole,
       );
       if (privileges.length > 0) {
         reruns.push({ table, roles: [role], privileges });
@@ -844,8 +958,9 @@ function schemaGrantReruns(
 }
 
 /**
- * A schema-wide grant also reaches what its coverage does not list: views, foreign tables, tables moved into
- * `public`, created at run time or outside the migrations. When the head runs one again, one notice says so,
+ * A schema-wide grant also reaches what its coverage does not list: foreign tables, and views and tables
+ * moved into `public`, created at run time or outside the migrations (views the migrations create in
+ * `public` are listed). When the head runs one again, one notice says so,
  * unless that run is already reported on a table. A run is told apart by its place in the migrations, so
  * moving an old one counts as new (an extra notice).
  */
@@ -904,7 +1019,8 @@ function grantExposure(
   scope: GrantScope,
   table: string,
   role: string,
-  added: readonly Pick<GrantGain, 'privilege' | 'columns'>[],
+  added: readonly Pick<GrantGain, 'privilege' | 'columns' | 'again'>[],
+  heldInBase: (view: ScopedView, role: string, p: TablePrivilege) => boolean,
 ): { severity: DeltaSeverity; reason?: string } {
   const apiRoles =
     role === 'public' ? COMPOSITION_ROLES : COMPOSITION_ROLES.includes(role) ? [role] : [];
@@ -963,7 +1079,62 @@ function grantExposure(
       }
     }
   }
-  return { severity: 'notice' };
+  return viewExposure(scope, table, role, added, heldInBase) ?? { severity: 'notice' };
+}
+
+/**
+ * A GRANT on a view the base already has running with its owner's rights: past the RLS of the tables behind
+ * it, the GRANT decides alone. Not what the role already held there, nor the same GRANT run again, and a
+ * materialized view only reads. A schema-wide GRANT counts for every view it may reach: one it reached when it
+ * ran, even if SQL the replay does not follow may have revoked it since, or dropped it, and one SQL outside
+ * the migration chain makes. It "reaches" a view only where the certain coverage shows it; those are named
+ * first.
+ */
+function viewExposure(
+  { head, ownerRightsViews }: GrantScope,
+  table: string,
+  role: string,
+  added: readonly Pick<GrantGain, 'privilege' | 'columns' | 'again'>[],
+  heldInBase: (view: ScopedView, role: string, p: TablePrivilege) => boolean,
+): { severity: 'high'; reason: string } | undefined {
+  const schemaWide = table === '*';
+  const candidates = schemaWide
+    ? [...ownerRightsViews]
+    : [[table, ownerRightsViews.get(table)] as const];
+  const reached = (view: ScopedView, name: string, p: TablePrivilege): boolean =>
+    view.outOfChain || privilegesIn(head.schemaGrantReach, name, role).has(p);
+  let mayReach: { severity: 'high'; reason: string } | undefined;
+  for (const [name, view] of candidates) {
+    if (view === undefined) {
+      continue;
+    }
+    const reach = added.filter(
+      (g) =>
+        !g.again &&
+        DML_COMMAND[g.privilege] !== undefined &&
+        (view.kind === 'view' || g.privilege === 'select') &&
+        // A column gain never had the whole privilege by name or by certain coverage: held could only be
+        // read from the reach of a view that may not exist, which also keeps what SQL may have revoked.
+        (g.columns !== undefined || !heldInBase(view, role, g.privilege)) &&
+        (!schemaWide || reached(view, name, g.privilege)),
+    );
+    if (reach.length === 0) {
+      continue;
+    }
+    const surely =
+      !schemaWide ||
+      (view.certain &&
+        reach.every((g) => privilegesIn(head.schemaGrantCoverage, name, role).has(g.privilege)));
+    const finding = {
+      severity: 'high' as const,
+      reason: `${role} is granted ${privilegeLabels(reach)} ${schemaWide ? `ON ALL TABLES IN SCHEMA public, which ${surely ? 'reaches' : 'may reach'} the ${view.kind} public.${name}` : `on the ${view.kind} public.${name}`} — it runs with its owner's rights, so the RLS of the tables behind it does not apply (GRANT added)`,
+    };
+    if (surely) {
+      return finding;
+    }
+    mayReach ??= finding;
+  }
+  return mayReach;
 }
 
 /**
@@ -997,13 +1168,17 @@ function diffSchemaUsage(base: RlsModel, head: RlsModel, scope: GrantScope, push
     }
     const certain = before === 'revoked' && after === undefined;
     const exposed =
-      grantExposure(scope, '*', role, DML_PRIVILEGES).severity === 'high' ||
+      // Held nothing: without USAGE no grant let the role in, so every one takes effect again.
+      grantExposure(scope, '*', role, DML_PRIVILEGES, () => false).severity === 'high' ||
       head.grants.some(
         (g) =>
           g.roles.some((r) => r === role || r === 'public') &&
           g.privileges.some((p) => RLS_BYPASSING_PRIVILEGES.has(p)),
       ) ||
-      head.uninterpreted.some((u) => u.kind === 'view' || u.kind === 'table-moved');
+      head.uninterpreted.some((u) => u.kind === 'view' || u.kind === 'table-moved') ||
+      // A view a DO block, a routine or SQL outside the chain may switch to its owner's rights leaves no
+      // 'view' record, and is as exposed as one a top-level ALTER switches.
+      (head.ownerRightsViews?.size ?? 0) > 0;
     const effect = `every grant ${role} holds on its tables, views and functions takes effect again`;
     push(
       {
