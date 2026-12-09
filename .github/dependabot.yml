@@ -25,6 +25,10 @@ updates:
       # that tsup uses for .d.ts files. Move to one by hand, with the whole suite (#22).
       - dependency-name: "typescript"
         update-types: ["version-update:semver-major"]
+      # Changesets CLI v3 no longer prints the "New tag:" lines changesets/action v1 reads to tell that it
+      # published, so on its own it would break the release. It moves with changesets/action v2, by hand (#52).
+      - dependency-name: "@changesets/cli"
+        update-types: ["version-update:semver-major"]
     commit-message:
       prefix: "chore(deps)"
       prefix-development: "chore(deps-dev)"
@@ -48,5 +52,10 @@ updates:
       actions-major:
         update-types: [major]
         group-by: dependency-name
+    ignore:
+      # changesets/action v2 refuses Changesets CLI v2 at startup and renames its inputs, so merged alone it
+      # stops every release (#52). It moves by hand, in the same pull request as the CLI v3 migration.
+      - dependency-name: "changesets/action"
+        update-types: ["version-update:semver-major"]
     commit-message:
       prefix: "ci"
