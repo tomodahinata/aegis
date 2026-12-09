@@ -163,10 +163,10 @@ dangerous, use `npm deprecate @aegiskit/<pkg>@<version> "reason — upgrade to <
 finding as safe, deprecate every affected version once the fixed one is on npm, so installs warn:
 
 ```bash
-npm view @aegiskit/policy-diff@0.3.0 version   # the fix must resolve first
-npm deprecate @aegiskit/policy-diff@"<0.3.0" "misses some access widenings; upgrade to >=0.3.0"
-npm deprecate @aegiskit/cli@"<0.5.0" "aegis diff misses some access widenings; upgrade to >=0.5.0"
-npm deprecate @aegiskit/mcp@"<0.3.0" "explain_policy_diff misses some access widenings; upgrade to >=0.3.0"
+npm view @aegiskit/policy-diff@0.4.0 version   # the fix must resolve first
+npm deprecate @aegiskit/policy-diff@"<0.4.0" "misses some access widenings; upgrade to >=0.4.0"
+npm deprecate @aegiskit/cli@"<0.6.0" "aegis diff misses some access widenings; upgrade to >=0.6.0"
+npm deprecate @aegiskit/mcp@"<0.3.1" "explain_policy_diff misses some access widenings; upgrade to >=0.3.1"
 ```
 
 (The versions shown come from the pending changesets — confirm them in the Version PR.)

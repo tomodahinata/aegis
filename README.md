@@ -63,7 +63,7 @@ diff shows that the access is new.
 
 ## Quick start
 
-Needs Node.js 22 or later. The behavior described here is `@aegiskit/cli` 0.5.0 or later (earlier
+Needs Node.js 22 or later. The behavior described here is `@aegiskit/cli` 0.6.0 or later (earlier
 versions missed some widenings; see [Accuracy](#accuracy)).
 
 ```bash
@@ -154,7 +154,7 @@ repositories and needs GitHub Code Security for private ones.
 | `policy-diff-trust` | (none) | Trusted helpers, separated by spaces or newlines, e.g. `public.is_member public.is_org_admin`. Unquoted ASCII names only (letters, digits, `_`, `.`); use the CLI's `--trust` for quoted names such as `public."Is_Member"` |
 | `github-token` | `github.token` | Token used to post the comment; the CLI never receives it |
 | `comment-author` | (auto) | Login whose marker comment is updated; set it when you use a GitHub App token |
-| `cli-version` | (Action's) | Exact `@aegiskit/cli` version to run (0.4.0 or later; 0.4.0 has the misses listed under [Accuracy](#accuracy)) |
+| `cli-version` | (Action's) | Exact `@aegiskit/cli` version to run (0.4.0 or later; 0.4.0 and 0.5.0 have the misses listed under [Accuracy](#accuracy), so use 0.6.0 or later) |
 | `cli-path` | (none) | Testing: path to a prebuilt `dist/main.js`; skips the install |
 | `node-version` | (none) | Run `actions/setup-node` with this version (22 or later); this changes `PATH` for later steps |
 
@@ -263,6 +263,10 @@ limits:
   runs is not modeled. Function and procedure bodies are read when they are defined, for what they may do
   when they run (a body that may switch RLS off or run policy DDL is a high review), since a trigger or a
   later migration may call them. A call of a routine whose body changes access is reviewed too.
+  A view that an `ALTER` in such a block, in a routine body, or in SQL outside the migration chain may make
+  run with its owner's rights counts as one (every view in `public` when the `ALTER` builds the name when it
+  runs). One that SQL it cannot read at all may have switched (a statement built from a table's rows, an
+  event trigger function the migrations do not define) does not: a `GRANT` on it is a notice.
   A `ROLLBACK` that undoes statements already applied, a `DROP … CASCADE` that may take a RESTRICTIVE policy
   with it, and a routine `RENAME TO` / `SET SCHEMA` the model cannot pin to one definition are reviewed
   rather than replayed.
@@ -316,34 +320,44 @@ limits:
   been re-run on them. The 9.2% of repositories with at least one finding (91 of 994) is not a
   vulnerability rate. See
   [`research/rls-precision-study`](./research/rls-precision-study).
-- **Diff engine:** a soundness oracle applies a fixed corpus of 344 migration pairs (259 of them widen
-  access) to a real PostgreSQL engine (PGlite) in two Supabase grant postures and measures what `anon` and
-  signed-in users can read and write. The gate is zero cases where a measured widening is reported as
-  `no-change` or `neutral`; it currently passes with zero. 22 of the 259 widening cases are reported
-  at notice level (`attention`: in the PR comment, but it does not fail CI without `--strict`), among them an
-  `ALTER FUNCTION … SECURITY DEFINER` behind a view, a helper function rewritten to `select true`, a
-  schema-wide grant run again that newly reaches a view, and a predicate edit that only changes a string
-  literal's case. It over-reports 21 of the 85 non-widening cases, each with a documented reason: what the
-  oracle cannot observe (attacker-chosen request headers, public Storage buckets, `SET ROLE` through role
-  membership) and what the model does not know (a helper body's result, whether a function the migration
-  defines is ever called, whether a policy was created before or after a function shadowing a builtin it
-  calls, a keyword-case-only predicate edit, what a `DO` block with `EXECUTE` or a `pg_roles` guard does, views
-  and tables outside the migrations that a schema-wide grant reaches, policies outside them on a partitioned
-  table, whether `PUBLIC` still holds a grant, tables that default privileges already reached, what a view
-  that was created again returns, whether a `CASCADE` had dropped a policy that is created again, whether a
-  routine runs the text it is given, that a policy created under another name replaces the one dropped). The corpus holds known patterns; it says nothing about patterns outside
-  it, and the known gaps listed above are not in it. See
-  [`packages/policy-diff/bench/oracle`](./packages/policy-diff/bench/oracle).
-- **Disclosure:** `@aegiskit/policy-diff` 0.1.0, used by `aegis diff` in `@aegiskit/cli` 0.3.0 and earlier,
-  by the Action, and by `explain_policy_diff` in `@aegiskit/mcp` 0.1.0, reported 198 of the 254 widening
-  cases the corpus held at the 0.2.0 release as `no-change` or `neutral`. The fixes and the patterns are listed under 0.2.0 in the
-  [`@aegiskit/policy-diff` changelog](./packages/policy-diff/CHANGELOG.md). If you relied on any of these,
-  upgrade and re-run `aegis diff --base <ref>` (or `explain_policy_diff`) over migrations merged since.
-  0.2.0 (`@aegiskit/cli` 0.4.0, Action v1.0.0, `@aegiskit/mcp` 0.2.0) could still miss a widening in three
-  situations: policies whose names differ only by case, inner quotes or length, two Supabase projects in one
-  repository, and, in the Action, a pull request that opens again what the base branch had closed after it was
-  opened (fixed for the default checkout, as of each run). `aegis scan` missed findings on policies with such
-  names too. Upgrade and run both again. See the [`@aegiskit/cli` changelog](./packages/cli/CHANGELOG.md).
+- **Diff engine:** a soundness oracle applies a fixed corpus of 378 migration pairs (288 of them widen access)
+  to a real PostgreSQL engine (PGlite) in two Supabase grant postures and measures what `anon` and signed-in
+  users can read and write, directly and through updatable views. The gate is zero cases where a measured
+  widening is reported as `no-change` or `neutral`; it currently passes with zero. 21 of the 288 widening
+  cases are reported at notice level (`attention`: in the PR comment, but it does not fail CI without
+  `--strict`), among them an `ALTER FUNCTION … SECURITY DEFINER` behind a view, a helper function rewritten to
+  `select true`, and a predicate edit that only changes a string literal's case. It over-reports 23 of the 90
+  non-widening cases, each with a documented reason: what the oracle cannot observe (attacker-chosen request
+  headers, public Storage buckets, `SET ROLE`
+  through role membership, a trigger a role adds to a view it was granted `TRIGGER` on) and what the model
+  does not know (a helper body's result, whether a function the migration defines is ever called, whether a
+  policy was created before or after a function shadowing a builtin it calls, a keyword-case-only predicate
+  edit, what a view that runs as the caller returns, what a `DO` block with `EXECUTE` or a `pg_roles` guard
+  does, views and tables outside the migrations that a schema-wide grant reaches, policies outside them on a
+  partitioned table, whether `PUBLIC` still holds a grant, tables that default privileges already reached,
+  what a view that was created again returns, whether a `CASCADE` had dropped a policy that is created again,
+  whether a routine runs the text it is given, that a policy created under another name replaces the one
+  dropped). The corpus holds known patterns; it says nothing about patterns outside it, and the known gaps
+  listed above are not in it. See [`packages/policy-diff/bench/oracle`](./packages/policy-diff/bench/oracle).
+- **Disclosure:** `@aegiskit/policy-diff` 0.1.0, used by `aegis diff` in `@aegiskit/cli` 0.3.0 and earlier, by
+  the Action, and by `explain_policy_diff` in `@aegiskit/mcp` 0.1.0, reported 198 of the 254 widening cases
+  the corpus held at the 0.2.0 release as `no-change` or `neutral`. The fixes and the patterns are listed
+  under 0.2.0 in the [`@aegiskit/policy-diff` changelog](./packages/policy-diff/CHANGELOG.md). If you relied
+  on any of these, upgrade and re-run `aegis diff --base <ref>` (or `explain_policy_diff`) over migrations
+  merged since. 0.2.0 (`@aegiskit/cli` 0.4.0, Action v1.0.0, `@aegiskit/mcp` 0.2.0) could still miss a
+  widening in three situations: policies whose names differ only by case, inner quotes or length, two Supabase
+  projects in one repository, and, in the Action, a pull request that opens again what the base branch had
+  closed after it was opened (fixed for the default checkout, as of each run). `aegis scan` missed findings on
+  policies with such names too. Upgrade and run both again. See the [`@aegiskit/cli`
+  changelog](./packages/cli/CHANGELOG.md). 0.3.0 (`@aegiskit/cli` 0.5.0, Action v1.1.0, `@aegiskit/mcp` 0.3.0)
+  reported a check option removed or loosened on a view without `security_invoker` as `no-change`, and a
+  `GRANT` on such a view only at notice level (`attention`, which does not fail CI without `--strict`), though
+  the view bypasses the RLS of the table behind it for reads and, if it is updatable, for writes. Of the 29
+  widening view cases the corpus gained, it concluded 7 `no-change`, 1 `neutral`, 18 `attention` and 3
+  `action-required`. Upgrade
+  to `@aegiskit/cli` 0.6.0 (Action v1.2.0, `@aegiskit/mcp` 0.3.1) and run `aegis diff --base <ref>` again over
+  migrations that granted access to such a view or changed its check option. See the
+  [`@aegiskit/policy-diff` changelog](./packages/policy-diff/CHANGELOG.md).
 
 More measurements: [`research/policy-gate-study`](./research/policy-gate-study) (how often migrations
 change access).

@@ -815,8 +815,9 @@ const CASES: readonly Case[] = [
     head: `${T} ${OPEN_TO_ANON} ${ANON_READS_ALL} ${REVOKE_AT_RUN_TIME} alter table public.t add column note text;`,
     expect: [],
   },
-  // The coverage lists only tables the migrations create, while the grant reaches views as well. One that
-  // is revoked and made again leaves as many grants as there were, and is still a new run.
+  // The coverage lists the views the grant reached when it ran, as it lists tables. One that is revoked and
+  // made again leaves as many grants as there were, and is still a new run. A view that runs with its
+  // owner's rights, newly reached, is high: the grant alone lets anon past the RLS of `t`.
   ...[
     { how: 'runs again', again: ANON_READS_ALL },
     {
@@ -824,22 +825,24 @@ const CASES: readonly Case[] = [
       again: `revoke select on all tables in schema public from anon; ${ANON_READS_ALL}`,
     },
   ].map(({ how, again }) => ({
-    name: `GRANT-RERUN a schema-wide grant ${how} after a view that bypasses RLS → review notice`,
+    name: `GRANT-RERUN a schema-wide grant ${how} after a view that bypasses RLS → high on the view`,
     base: `${T} ${OWN} ${ANON_READS_ALL} create view public.v as select * from public.t;`,
     head: `${T} ${OWN} ${ANON_READS_ALL} create view public.v as select * from public.t; ${again}`,
-    expect: [{ kind: 'requires-review' as const, severity: 'notice' as const, table: '*' }],
+    expect: [{ kind: 'widening' as const, severity: 'high' as const, table: 'v' }],
     check: (deltas: readonly AccessDelta[]) => {
       expect(deltas[0]?.summary).toContain(
-        'GRANT SELECT ON ALL TABLES IN SCHEMA public runs again for anon',
+        "anon is granted SELECT on the view public.v — it runs with its owner's rights",
       );
     },
   })),
   {
-    name: 'GRANT-RERUN a view granted by name after the schema-wide grant → notice',
+    // The schema-wide grant ran before the view existed, so it never reached it: without automatic grants,
+    // the GRANT by name is what lets anon read every row past the RLS of `t` (the oracle measures it).
+    name: 'GRANT-RERUN a definer view granted by name after the schema-wide grant → high',
     base: `${T} ${OWN} ${ANON_READS_ALL} create view public.v as select * from public.t;`,
     head: `${T} ${OWN} ${ANON_READS_ALL} create view public.v as select * from public.t;
            grant select on public.v to anon;`,
-    expect: [{ kind: 'widening', severity: 'notice', table: 'v' }],
+    expect: [{ kind: 'widening', severity: 'high', table: 'v' }],
   },
   // ── F0: digest-keyed uninterpreted net ──────────────────────────────────────────────────────
   {
