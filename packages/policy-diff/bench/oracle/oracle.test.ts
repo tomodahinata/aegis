@@ -93,10 +93,6 @@ const ATTENTION_ONLY_WIDENINGS: ReadonlyMap<string, string> = new Map([
     'like a GRANT that opens only the rows an owner-scoped policy allows: a notice widening',
   ],
   [
-    'schema-wide GRANT runs again after a view that bypasses RLS was created',
-    'the model does not record which views a schema-wide grant reached, so running it again is a notice review',
-  ],
-  [
     'a schema-wide GRANT runs again and newly reaches only a security_invoker view',
     'the same: running it again is a notice review',
   ],

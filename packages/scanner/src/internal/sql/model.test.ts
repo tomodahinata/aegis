@@ -708,6 +708,44 @@ describe('buildRlsModel — cost grows linearly with the history', () => {
       'r2:authenticated,r4,r5,r6:insert,select,update',
     ]);
   }, 60_000);
+
+  it('views made outside the migration chain, over 8x the renames, cost under 20x the time', () => {
+    const files = (n: number) => {
+      const chain: string[] = [];
+      const manual: string[] = [];
+      for (let i = 0; i < n; i += 1) {
+        chain.push(`create table public.t${i} (id int); alter table public.t${i} rename to r${i};`);
+        manual.push(`create view public.v${i} as select 1 as id;`);
+      }
+      return [
+        { path: '/r/supabase/migrations/0001_m.sql', text: chain.join('\n') },
+        { path: '/r/supabase/migrations/manual/views.sql', text: manual.join('\n') },
+      ];
+    };
+    const time = (n: number): number => {
+      const input = files(n);
+      const started = cpuMs();
+      buildRlsModel(input);
+      return cpuMs() - started;
+    };
+    time(500); // warm-up
+    let fastestSmall = Number.POSITIVE_INFINITY;
+    let fastestLarge = Number.POSITIVE_INFINITY;
+    for (let run = 0; run < 3; run += 1) {
+      fastestSmall = Math.min(fastestSmall, time(500));
+      fastestLarge = Math.min(fastestLarge, time(4000));
+    }
+    expect(fastestLarge / fastestSmall).toBeLessThan(20);
+    // Still exact: a view made outside the chain is listed under each name the chain gave it.
+    const renamed = buildRlsModel([
+      { path: '/r/supabase/migrations/0001_m.sql', text: 'alter view public.x rename to y;' },
+      { path: '/r/supabase/migrations/manual/x.sql', text: 'create view public.x as select 1;' },
+    ]).ownerRightsViews;
+    expect(Object.fromEntries(renamed ?? [])).toEqual({
+      x: { kind: 'view', formerNames: [], mayBeDropped: true, outOfChain: true },
+      y: { kind: 'view', formerNames: ['x'], mayBeDropped: true, outOfChain: true },
+    });
+  }, 60_000);
 });
 
 // One long statement that repeats the start of a pattern with no `;`, inside a routine body, a DO block
@@ -759,6 +797,28 @@ describe('buildRlsModel — a statement that repeats a pattern head costs linear
     ['a DROP in an ALTER TABLE', (n) => `alter table public.t ${filled('drop ', n)};`],
     // A long stripped comment leaves such a run.
     ['a whitespace run in a DROP TABLE list', (n) => `drop table public.t${' '.repeat(n)}x;`],
+    [
+      'a whitespace run after WITH CHECK OPTION',
+      (n) => `create view public.v as select 1 with check option${' '.repeat(n)}x;`,
+    ],
+    [
+      'a string after WITH CHECK OPTION',
+      (n) => `create view public.v as select 1 with check option '${'a'.repeat(n)}' x;`,
+    ],
+    [
+      'nested SET groups of one ALTER in a DO block',
+      (n) =>
+        doBlock(
+          `alter table public.t set (check_option = ${filled('set (', n)}x${')'.repeat(Math.ceil(n / 5))});\nexception when others then null;`,
+        ),
+    ],
+    [
+      'SET groups of one ALTER in a DO block',
+      (n) =>
+        doBlock(
+          `alter table public.t ${filled('set (fillfactor = 70), ', n)}set (check_option = local);\nexception when others then null;`,
+        ),
+    ],
     ['a whitespace run before CASCADE', (n) => `drop table public.t${' '.repeat(n)}cascade;`],
     [
       'a whitespace run in a DROP FUNCTION list',

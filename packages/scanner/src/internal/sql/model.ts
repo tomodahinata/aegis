@@ -33,6 +33,7 @@ import {
 } from './lexer';
 import {
   canonicalSql,
+  closingParen,
   maskNonCode,
   matchingParen,
   splitTopLevel,
@@ -107,6 +108,23 @@ export type PolicyCommand = 'all' | 'select' | 'insert' | 'update' | 'delete';
  * calibration is for app tables; e.g. `WITH CHECK (true)` on a public-upload bucket is idiomatic).
  */
 export type PolicySchema = 'public' | 'storage';
+
+/** A view in `public` that runs with its owner's rights (see {@link RlsModel.ownerRightsViews}). */
+export interface OwnerRightsView {
+  readonly kind: 'view' | 'materialized view';
+  /** The names it had in `public` before it was renamed, latest first. */
+  readonly formerNames: readonly string[];
+  /**
+   * It may not exist: a `DROP … CASCADE` may have dropped it (names cannot prove it), or only SQL outside
+   * the migration chain creates it. A GRANT that names it shows it is there.
+   */
+  readonly mayBeDropped: boolean;
+  /**
+   * Only SQL outside the migration chain creates it, at a point the replay cannot place: any schema-wide
+   * grant may reach it, and none counts as held on it.
+   */
+  readonly outOfChain?: true;
+}
 
 export interface PolicyInfo {
   /** Policy name as PostgreSQL stores it (see `pgIdent`) — the identity DROP and ALTER go by. */
@@ -290,7 +308,7 @@ export interface UninterpretedStatement {
     // `ALTER DEFAULT PRIVILEGES … GRANT` to an API role — future tables are exposed by default.
     | 'default-privileges'
     // A view that does not run as the caller (`security_invoker`), or a materialized view: RLS bypass. Also
-    // any view moved into `public`.
+    // one whose check option is loosened, and any view moved into `public`.
     | 'view'
     // A foreign table created in `public`, moved into it or pointed elsewhere there, or a whole foreign schema
     // imported into it: PostgreSQL has no Row Level Security for one, so every role with a grant on it reads
@@ -352,8 +370,10 @@ export interface RlsModel {
    * the `*` entries of `grants` do not say: PostgreSQL expands such a grant over the tables that exist
    * when it runs, a per-table REVOKE takes one back out, and the `*` entry stays.
    *
-   * - Tables: those these migrations create in `public`, partitions included. Never a view, a foreign
-   *   table or a table created elsewhere, although the grant reaches them too.
+   * - Tables: those these migrations create in `public`, partitions included, and the views they create
+   *   there (of every kind) under their name now. This bound leaves out a view a `DROP … CASCADE` may have
+   *   dropped; {@link schemaGrantReach} keeps it. Never a foreign table, nor a relation created outside
+   *   `public` or by SQL the replay does not follow, although the grant reaches them too.
    * - Roles: the grantees as written, with PUBLIC as `public`. Every role also holds what `public` holds,
    *   and the two are not merged. Privileged roles ({@link PRIVILEGED_ROLES}) are left out, as are roles
    *   past the first 16 that are not API roles.
@@ -382,6 +402,14 @@ export interface RlsModel {
    * back. Absent when both hold it (the default), so a redundant GRANT USAGE changes nothing here.
    */
   readonly publicUsageRevoked?: ReadonlyMap<ApiCaller, LostUsage>;
+  /**
+   * The views in `public` that may run with their owner's rights after these migrations (a materialized view
+   * always does): the RLS of the tables behind one does not apply, so its grants alone decide who gets
+   * through. Includes a view an `ALTER` in a `DO` block, a routine body or SQL outside the migration chain may
+   * make run so, and one such SQL creates. A view only SQL the replay cannot read at all (built from a
+   * table's rows, an unknown event trigger) may have switched may be missing. Absent when there is none.
+   */
+  readonly ownerRightsViews?: ReadonlyMap<string, OwnerRightsView>;
   /** Table grants on schemas other than `public` (see {@link SchemaGrantInfo}). */
   readonly otherSchemaGrants: readonly SchemaGrantInfo[];
   readonly securityDefinerFunctions: readonly FunctionInfo[];
@@ -557,6 +585,13 @@ const PARTITION_ACTION = new RegExp(String.raw`^(attach|detach)\s+partition\s+($
 const GRANT = /^grant\s+/i;
 const REVOKE = /^revoke\s+/i;
 const DEFAULT_PRIVILEGES = /^alter\s+default\s+privileges\b/i;
+/**
+ * SQL that may change how a view runs or what it checks, or which view has a name: an option named, a view
+ * created or replaced, a rename, a move between schemas. (Not every mention of a view: `REFRESH MATERIALIZED
+ * VIEW` in a routine changes none of these.)
+ */
+const MAY_CHANGE_VIEW =
+  /\b(?:security_invoker|check_option)\b|\bcheck\s+option\b|\bcreate\s+(?:or\s+replace\s+)?(?:(?:temp|temporary|recursive)\s+)*view\b|\brename\s+to\b|\bset\s+schema\b/i;
 const CREATE_VIEW = new RegExp(
   String.raw`^create\s+(?:or\s+replace\s+)?((?:temp|temporary)\s+)?(?:recursive\s+)?(materialized\s+)?view\s+(?:if\s+not\s+exists\s+)?(${QNAME})([\s\S]*)$`,
   'i',
@@ -571,6 +606,15 @@ const DO_BLOCK = /^do\b/i;
 const CREATE_EVENT_TRIGGER = /^create\s+event\s+trigger\b/i;
 const QNAME_ONLY = new RegExp(`^${QNAME}$`, 'i');
 const QNAME_AT = new RegExp(QNAME, 'iy');
+/** A name, or part of one, built when the SQL runs: a `format()` specifier, a quote, a concatenation. */
+const BUILT_NAME = /[%']|\|\|/;
+/** A statement that may point unqualified names away from `public` (a routine's own setting aside). */
+const SETS_SEARCH_PATH = /\bsearch_path\b/i;
+const DEFINES_ROUTINE =
+  /^(?:create\s+(?:or\s+replace\s+)?|alter\s+)(?:function|procedure|routine)\b/i;
+/** An ALTER of a relation that does nothing when the relation is not there. */
+const ALTER_IF_EXISTS =
+  /^alter\s+(?:table|view|materialized\s+view|foreign\s+table|index)\s+if\s+exists\b/i;
 // ALTER TABLE / VIEW / FOREIGN TABLE actions that change columns, constraints, triggers or storage, or only
 // take rows away from a parent (the other actions are read one by one). On masked, single-spaced text.
 const NEUTRAL_ACTION =
@@ -1221,6 +1265,15 @@ class GrantStore {
     }
   }
 
+  /** Drop one table's entries from before `seq`: a relation dropped then had them. */
+  removeTableBefore(schema: string, table: string, seq: number): void {
+    for (const entry of [...this.entries(schema, table)]) {
+      if (entry.seq < seq) {
+        this.remove(entry);
+      }
+    }
+  }
+
   /** Drop one table's entries (its ACL goes with it). A schema-wide grant is not the table's. */
   removeTable(schema: string, table: string): void {
     for (const entry of this.bySchema.get(schema)?.get(table) ?? []) {
@@ -1333,7 +1386,20 @@ function recordInvokerRemoved(record: RecordUninterpreted, schema: string, name:
   const label = displayName(schema, name);
   record('view', schema === 'public' ? 'high' : 'notice', {
     table: label,
-    detail: `view "${label}" no longer runs as the caller (security_invoker removed) — it bypasses the RLS of the tables it reads`,
+    detail: `view "${label}" no longer runs as the caller (security_invoker removed) — it bypasses the RLS of the tables it reads or, if it is updatable, writes`,
+  });
+}
+
+/** A view that runs as its owner and checks less of what is written through it: its WHERE was the guard. */
+function recordCheckOptionLoosened(
+  record: RecordUninterpreted,
+  schema: string,
+  name: string,
+): void {
+  const label = displayName(schema, name);
+  record('view', schema === 'public' ? 'high' : 'notice', {
+    table: label,
+    detail: `view "${label}" checks less of what is written through it (check_option removed or loosened) — unless it runs as the caller, rows outside the view can be written past RLS`,
   });
 }
 
@@ -1544,11 +1610,30 @@ const sameObject = (a: ObjectName, b: ObjectName): boolean =>
 /** A view or routine whose definition names other objects. Follows its renames. */
 interface Dependent {
   readonly kind: 'view' | 'routine';
-  /** Statement sequence number of the (last) CREATE of a view. */
+  /** Statement sequence number of the CREATE of a view (CREATE OR REPLACE keeps the view). */
   readonly seq: number;
+  /** For a view: what it is while it runs with its owner's rights, undefined while it runs as the caller. */
+  ownerRights?: 'view' | 'materialized view' | undefined;
+  /**
+   * For a view: the last statement that set how it runs — its CREATE (CREATE OR REPLACE replaces its
+   * options) or a later SET/RESET of `security_invoker`.
+   */
+  optionsSeq?: number;
+  /** Its check option, and the statement that set it; undefined when that is not known. */
+  check?: { readonly value: CheckOption; readonly seq: number } | undefined;
+  /** A CASCADE drop may have taken this view along (names cannot prove it): how it runs is not known. */
+  mayBeDropped?: true;
   name: ObjectName;
   /** Per overload (a view has one, under ''). */
   readonly mentions: Map<string, Mentions>;
+}
+
+/**
+ * The key of a view or routine in `dependents`: `schema.name`, and `schema.name()` for a routine, since
+ * PostgreSQL keeps relations and routines apart (a function may have a view's name).
+ */
+function dependentKey(kind: Dependent['kind'], { schema, name }: ObjectName): string {
+  return kind === 'routine' ? `${schema}.${name}()` : `${schema}.${name}`;
 }
 
 /** An object's earlier names, latest first. */
@@ -1913,6 +1998,71 @@ function dropsSecurityInvoker(reset: boolean, list: string): boolean {
   return reset ? setting !== 'absent' : setting === 'definer';
 }
 
+/**
+ * How much a view checks of what is written through it: nothing, its own condition, or also those of the
+ * views below it. Ordered from least to most.
+ */
+type CheckOption = 'none' | 'local' | 'cascaded';
+const CHECK_RANK: Readonly<Record<CheckOption, number>> = { none: 0, local: 1, cascaded: 2 };
+
+/** The check option an option list sets: `absent` when it sets none, undefined when it cannot be read. */
+function checkOptionIn(list: string): CheckOption | 'absent' | undefined {
+  let found: CheckOption | 'absent' = 'absent';
+  for (const entry of splitTopLevel(list, ',')) {
+    const option = parseReloption(entry);
+    if (option === undefined) {
+      if (/check_option/i.test(entry)) {
+        return undefined;
+      }
+    } else if (option.name === 'check_option') {
+      const value = option.value?.toLowerCase();
+      if (value !== 'local' && value !== 'cascaded') {
+        return undefined;
+      }
+      found = value;
+    }
+  }
+  return found;
+}
+
+/**
+ * The check option a CREATE VIEW gives (`afterName` as for {@link createsInvokerView}): from its option list
+ * or a trailing `WITH [LOCAL | CASCADED] CHECK OPTION`, the stronger if both; undefined if unreadable.
+ */
+function createdCheckOption(afterName: string): CheckOption | undefined {
+  const code = maskNonCode(afterName, { maskQuotedIdents: true });
+  const asAt = /\bas\b/i.exec(code)?.index ?? afterName.length;
+  const withAt = /\bwith\s*\(/i.exec(code.slice(0, asAt))?.index;
+  const options = withAt === undefined ? '' : firstGroup(afterName.slice(withAt, asAt));
+  const listed = options === undefined ? undefined : checkOptionIn(options);
+  if (listed === undefined) {
+    return undefined;
+  }
+  // Trimmed first: blanks on both sides of an optional `;` before `$` would backtrack over a long blank run.
+  const trailing = /\bwith\s+(?:(local|cascaded)\s+)?check\s+option$/i.exec(
+    code.trimEnd().replace(/;$/, '').trimEnd(),
+  );
+  const clause: CheckOption =
+    trailing === null
+      ? 'none'
+      : ((trailing[1]?.toLowerCase() as CheckOption | undefined) ?? 'cascaded');
+  return listed === 'absent' || CHECK_RANK[clause] > CHECK_RANK[listed] ? clause : listed;
+}
+
+/**
+ * May `SET (…)` / `RESET (…)` of a view's option list let more be written through it, in a block whose
+ * view is not known? Every change of `check_option` may, except to `cascaded`, which checks the most. An
+ * entry that cannot be read and mentions the option counts (fail closed).
+ */
+function loosensCheckOption(reset: boolean, list: string): boolean {
+  return splitTopLevel(list, ',').some((entry) => {
+    const option = parseReloption(entry);
+    return option === undefined
+      ? /check_option/i.test(entry)
+      : option.name === 'check_option' && (reset || option.value?.toLowerCase() !== 'cascaded');
+  });
+}
+
 /** The text inside the first parenthesized group of `clause` (code-aware), or undefined. */
 function firstGroup(clause: string): string | undefined {
   const open = maskNonCode(clause, { maskQuotedIdents: true }).indexOf('(');
@@ -1961,29 +2111,79 @@ function doBlockBody(block: string): string | undefined {
 }
 
 /**
- * Does an ALTER VIEW / ALTER TABLE in a block (`statement` starts right after the relation name) leave
- * the view running as its owner? Every `SET (…)` / `RESET (…)` group is read like the top-level
- * statement; a mention of `security_invoker` this cannot read counts as a removal (fail closed).
+ * What an ALTER VIEW / ALTER TABLE in a block (`statement` starts right after the relation name) may do to
+ * the view: leave it running as its owner, or check less of what is written through it. Every `SET (…)` /
+ * `RESET (…)` group is read like the top-level statement; a mention of either option this cannot read
+ * counts as a change (fail closed).
  */
-function blockDropsSecurityInvoker(statement: string): boolean {
+function blockViewOptions(statement: string): { invokerRemoved: boolean; checkLoosened: boolean } {
   const code = maskNonCode(statement, { maskQuotedIdents: true });
   const end = code.indexOf(';');
   const clause = end === -1 ? statement : statement.slice(0, end);
-  if (!/security_invoker/i.test(clause)) {
-    return false;
-  }
-  let readable = false;
-  for (const m of code.slice(0, clause.length).matchAll(/\b(set|reset)\s*\(/gi)) {
-    const options = firstGroup(clause.slice(m.index));
-    if (options === undefined) {
-      return true;
+  const invoker = /security_invoker/i.test(clause);
+  const check = /check_option/i.test(clause);
+  let invokerRemoved = false;
+  let checkLoosened = false;
+  let invokerRead = false;
+  let checkRead = false;
+  // Each group is read on the code masked once, and one inside a group already read is part of its
+  // options (skipping it keeps nested groups linear: see the linear-time suite in model.test.ts).
+  const clauseCode = code.slice(0, clause.length);
+  let groupEnd = -1;
+  for (const m of clauseCode.matchAll(/\b(set|reset)\s*\(/gi)) {
+    const open = m.index + m[0].length - 1;
+    if (open < groupEnd) {
+      continue;
     }
-    if (dropsSecurityInvoker((m[1] ?? '').toLowerCase() === 'reset', options)) {
-      return true;
+    const close = closingParen(clauseCode, open);
+    if (close === -1) {
+      return { invokerRemoved: invoker, checkLoosened: check };
     }
-    readable ||= invokerSetting(options) !== 'absent';
+    groupEnd = close;
+    const options = clause.slice(open + 1, close);
+    const reset = (m[1] ?? '').toLowerCase() === 'reset';
+    invokerRemoved ||= dropsSecurityInvoker(reset, options);
+    checkLoosened ||= loosensCheckOption(reset, options);
+    invokerRead ||= invokerSetting(options) !== 'absent';
+    checkRead ||= /check_option/i.test(options);
   }
-  return !readable;
+  return {
+    invokerRemoved: invokerRemoved || (invoker && !invokerRead),
+    checkLoosened: checkLoosened || (check && !checkRead),
+  };
+}
+
+/**
+ * The ALTER VIEW / ALTER TABLE statements of a block, each as its text after the relation name up to the next
+ * one or its own `;`, however long, and whether it may name a relation in `public`. Several may share one
+ * `;` (an EXECUTE string), so each is read on its own. The pieces do not overlap, and the search for a `;`
+ * starts past the last one found: linear time.
+ */
+function* blockAlterStatements(
+  block: string,
+): Generator<{ name: string | undefined; text: string; inPublic: boolean }> {
+  const matches = [...block.matchAll(BLOCK_ALTER_RELATION)];
+  if (matches.length === 0) {
+    return;
+  }
+  const masked = maskNonCode(block, { maskQuotedIdents: true });
+  let end = -1;
+  for (const [i, m] of matches.entries()) {
+    const start = m.index + m[0].length;
+    QNAME_AT.lastIndex = start;
+    const name = QNAME_AT.exec(block)?.[0];
+    const nameEnd = start + (name?.length ?? 0);
+    if (end < nameEnd) {
+      const semicolon = masked.indexOf(';', nameEnd);
+      end = semicolon === -1 ? block.length : semicolon + 1;
+    }
+    const next = matches[i + 1]?.index ?? block.length;
+    yield {
+      name,
+      text: block.slice(nameEnd, Math.max(nameEnd, Math.min(end, next))),
+      inPublic: namedInPublic(block, start),
+    };
+  }
 }
 
 /** Is one statement of a block's code DDL that cannot change access (see `ACCESS_NEUTRAL_DDL`)? */
@@ -2364,17 +2564,17 @@ function opaqueCodeEffects(
       high.add('grants privileges to an API role (or to a role computed at run time)');
     }
   }
-  for (const m of block.matchAll(BLOCK_ALTER_RELATION)) {
-    const start = m.index + m[0].length;
-    QNAME_AT.lastIndex = start;
-    const nameEnd = start + (QNAME_AT.exec(block)?.[0].length ?? 0);
-    if (!blockDropsSecurityInvoker(block.slice(nameEnd, nameEnd + 512))) {
-      continue;
-    }
-    if (namedInPublic(block, start)) {
+  for (const alter of blockAlterStatements(block)) {
+    const options = blockViewOptions(alter.text);
+    if (options.invokerRemoved && alter.inPublic) {
       high.add('makes a view stop running as the caller (security_invoker removed)');
-    } else {
+    } else if (options.invokerRemoved) {
       notice.add('changes the security_invoker option of a view outside public');
+    }
+    if (options.checkLoosened && alter.inPublic) {
+      high.add('makes a view check less of what is written through it (check_option)');
+    } else if (options.checkLoosened) {
+      notice.add('changes the check_option of a view outside public');
     }
   }
   // The same statements with any other role or a pinned search_path stay notices (as at top level).
@@ -2880,9 +3080,23 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
   // policy was created.
   let unseenDropSeq = -1;
   let cascadeSeq = -1;
+  // Where a statement last may have pointed unqualified names away from `public` (the model reads them as
+  // public whatever the search_path).
+  let searchPathSeq = -1;
+  // Public names a followed DROP [MATERIALIZED] VIEW freed, and when: PostgreSQL dropped the grants on that
+  // view with it, so the model's grants under the name from before then are stale.
+  const viewDroppedAt = new Map<string, number>();
   // Up to where SQL the replay does not follow may have switched RLS on, for any table: the last statement
   // that ran such SQL, or every later one once a routine or an event trigger can.
   let unseenEnableSeq = -1;
+  // The replay order, planned up front: whether an out-of-chain file may change a view decides the next.
+  const plan = planReplay(sources);
+  // Up to where SQL the replay does not follow may have changed how a view runs or what it checks (its
+  // options, or the view replaced): a view's `security_invoker` and check option from before then are not
+  // certain. An out-of-chain file may have run at any time, so one that may change a view leaves none certain.
+  let unseenViewOptionSeq = plan.some((u) => u.outOfChain && MAY_CHANGE_VIEW.test(u.source.text))
+    ? Number.POSITIVE_INFINITY
+    : -1;
   const policySeq = new WeakMap<MutablePolicy, number>();
   // The last statement whose effect the model applied (see MODEL_INERT_HEAD) — what a ROLLBACK may undo.
   let lastAppliedSeq = -1;
@@ -2891,12 +3105,23 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
   // never a dollar-quoted one. A CASCADE drop of what one names drops it too (see `applyCascadeDrop`).
   // Keyed by `schema.name`.
   const dependents = new Map<string, Dependent>();
+  // Once any view has run with its owner's rights, CASCADE drops are followed into views (see
+  // `applyCascadeDrop`). Never reset: following more drops only marks more views `mayBeDropped`, which
+  // errs toward review, and checking the views on every drop would cost time quadratic in the migrations.
+  let sawOwnerRightsView = false;
+  // Views in `public` that SQL outside the migration chain creates to run with their owner's rights, by
+  // name, and the chain's views (by key) that a routine or such SQL may make run so: either may run at any
+  // time, so they are marked at the end, whatever came after them. `anyTimeAllPublic`: one of them may do it
+  // to every view in `public` (it builds the view's name when it runs).
+  const outOfChainOwnerViews = new Map<string, OwnerRightsView['kind']>();
+  const anyTimeOwnerViews = new Set<string>();
+  let anyTimeAllPublic = false;
   // Each name a definition mentions → what mentions it: views and routines, and RESTRICTIVE policies. May
   // hold objects dropped or redefined since: a lookup confirms each.
   const dependentsByName = new Map<string, Set<Dependent>>();
   const restrictiveByName = new Map<string, Set<MutablePolicy>>();
-  // Earlier names of a renamed or moved object (by its `schema.name` now), and of a renamed column (by its
-  // name now, whatever the table): PostgreSQL's dependencies follow the object, so a policy written
+  // Earlier names of a renamed or moved object (by its `schema.name` now, `schema.name()` for a routine),
+  // and of a renamed column (by its name now, whatever the table): PostgreSQL's dependencies follow the object, so a policy written
   // against the old name still depends on it.
   const formerNames = new Map<string, FormerName>();
   const formerColumns = new Map<string, Set<string>>();
@@ -2907,7 +3132,7 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
   // Each RESTRICTIVE policy a CASCADE drop may have taken → the reviews that say so.
   const cascadeReviews = new Map<MutablePolicy, CascadeReview[]>();
 
-  for (const unit of planReplay(sources)) {
+  for (const unit of plan) {
     const { source } = unit;
     let statements: Iterable<ObservedStatement> = observeStatements(source.text, catalog);
     let fates: TableFates | undefined;
@@ -2943,6 +3168,9 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
             };
       const loc: SqlLocation = { file: source.path, line: stmt.line, column: stmt.column };
       const text = stmt.text;
+      if (SETS_SEARCH_PATH.test(stripped) && !DEFINES_ROUTINE.test(stripped)) {
+        searchPathSeq = seq;
+      }
       if (maintenanceRoutines.size > 0 && !addOnly) {
         noteMaintenanceCall(stripped, seq, loc);
       }
@@ -2974,6 +3202,7 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
         followUnseenRevokes(stripped);
         if (CREATE_EVENT_TRIGGER.test(stripped)) {
           unseenEnableSeq = Number.POSITIVE_INFINITY;
+          unseenViewOptionSeq = Number.POSITIVE_INFINITY;
         }
       }
       const recordedBefore = uninterpreted.length;
@@ -3029,6 +3258,7 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
           if (!addOnly) {
             certainGrants.revokeEverything();
             noteUnseenRevokes([ANY_REVOKE]);
+            unseenViewOptionSeq = Math.max(unseenViewOptionSeq, seq);
           }
         }
       } else if (proceduralEnable || selectInto || !MODEL_INERT_HEAD.test(stripped)) {
@@ -3045,6 +3275,9 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
       if (!addOnly) {
         for (const view of droppedViews(stripped)) {
           dependents.delete(view);
+          if (view.startsWith('public.')) {
+            viewDroppedAt.set(view.slice('public.'.length), seq);
+          }
         }
       }
 
@@ -3091,6 +3324,15 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
             adoptedByChain.add(created);
           }
           if (!addOnly) {
+            // A dropped view leaves its grants under its name in the model: the new table holds none. A
+            // plain CREATE needs a free name, so every grant there is stale. CREATE … IF NOT EXISTS may have
+            // done nothing (a relation the model does not hold may have the name), so only the grants from
+            // before a DROP VIEW the replay followed are.
+            if (CREATES_IF_ABSENT.test(stripped)) {
+              clearDroppedViewGrants(name);
+            } else {
+              grants.removeTable('public', name);
+            }
             certainGrants.create(created, seq);
             possibleGrants.create(created, seq);
           }
@@ -3154,7 +3396,15 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
       const alter = ALTER_RELATION.exec(stripped);
       if (alter?.[1] && alter[2] && alter[3]) {
         const relation = alter[1].replace(/\s+/g, ' ').toLowerCase();
-        applyAlterTable(alter[2], alter[3], loc, record, addOnly, relation);
+        applyAlterTable(
+          alter[2],
+          alter[3],
+          loc,
+          record,
+          addOnly,
+          relation,
+          ALTER_IF_EXISTS.test(stripped),
+        );
         continue;
       }
       const indexRename = ALTER_INDEX_RENAME.exec(stripped);
@@ -3163,7 +3413,15 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
         // under the old name — a same-name CREATE TABLE after it (RLS off) then read as a no-op.
         const { schema, name } = parseQualified(indexRename[1]);
         if (schema === 'public' && tables.has(name)) {
-          applyAlterTable(indexRename[1], `rename to ${indexRename[2]}`, loc, record, addOnly);
+          applyAlterTable(
+            indexRename[1],
+            `rename to ${indexRename[2]}`,
+            loc,
+            record,
+            addOnly,
+            'table',
+            ALTER_IF_EXISTS.test(stripped),
+          );
         }
         continue; // otherwise a real index: renaming one changes no access
       }
@@ -3331,6 +3589,7 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
           record,
           pinnedFunction,
         );
+        noteRoutineRemovals(functionBody(stripped), addOnly);
         if (!addOnly) {
           const body = functionBody(stripped);
           noteMaintenance(body.text, Number.POSITIVE_INFINITY, loc, fnName);
@@ -3350,6 +3609,7 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
           record,
           pinnedFunction,
         );
+        noteRoutineRemovals(functionBody(stripped), addOnly);
         if (!addOnly) {
           const procedure = parseQualified(createProc[1]);
           const body = functionBody(stripped);
@@ -3372,7 +3632,7 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
               dropOverloads(functions, key, args);
               dropOverloads(functionDefs, key, args);
               if (!functionDefs.has(key)) {
-                dependents.delete(key);
+                dependents.delete(`${key}()`);
               }
             }
           }
@@ -3411,14 +3671,40 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
       if (createView?.[3]) {
         if (createView[1] === undefined) {
           const { schema, name } = parseQualified(createView[3]);
+          const kind = createView[2] === undefined ? 'view' : 'materialized view';
+          const invoker = kind === 'view' && createsInvokerView(createView[4] ?? '');
           if (!addOnly) {
-            noteDependent('view', { schema, name }, '', mentionsOf(createView[4] ?? ''));
+            // CREATE OR REPLACE keeps the relation, and with it its privileges — unless it may be gone, and
+            // this one is new.
+            const before = dependents.get(`${schema}.${name}`);
+            const replaced =
+              before?.kind === 'view' &&
+              /^create\s+or\s+replace\b/i.test(stripped) &&
+              !before.mayBeDropped &&
+              before.seq > Math.max(unseenDropSeq, cascadeSeq);
+            const view = noteDependent(
+              'view',
+              { schema, name },
+              '',
+              mentionsOf(createView[4] ?? ''),
+              replaced,
+            );
+            view.ownerRights = invoker ? undefined : kind;
+            sawOwnerRightsView ||= !invoker;
+            view.optionsSeq = seq;
+            const check = createdCheckOption(createView[4] ?? '');
+            view.check = check === undefined ? undefined : { value: check, seq };
+            if (schema === 'public' && !replaced) {
+              certainGrants.create(view, seq);
+              possibleGrants.create(view, seq);
+            }
+          } else if (!invoker && schema === 'public') {
+            noteOutOfChainOwner(name, kind); // it may have run
           }
-          const invoker = createView[2] === undefined && createsInvokerView(createView[4] ?? '');
           if (!invoker) {
             record('view', schema === 'public' ? 'high' : 'notice', {
               table: displayName(schema, name),
-              detail: `${createView[2] !== undefined ? 'materialized view' : 'view'} "${displayName(schema, name)}" runs with its owner's privileges (no security_invoker) and bypasses the RLS of the tables it reads`,
+              detail: `${kind} "${displayName(schema, name)}" runs with its owner's privileges (no security_invoker) and bypasses the RLS of the tables it reads${kind === 'view' ? ' or, if it is updatable, writes' : ''}`,
             });
           }
         }
@@ -3481,10 +3767,24 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
         if (body === undefined || runsUnknownSql(body)) {
           unseenEnableSeq = Math.max(unseenEnableSeq, seq);
         }
+        if (body === undefined || runsUnknownSql(body) || MAY_CHANGE_VIEW.test(body)) {
+          unseenViewOptionSeq = Math.max(unseenViewOptionSeq, seq);
+        }
+        // A view the block may make run as its owner may be one now: a GRANT on it is judged so.
+        const removals = invokerRemovalsIn(body ?? '');
+        for (const view of removals.names) {
+          markOwnerRights(dependents.get(dependentKey('view', view)));
+        }
+        if (removals.anyPublic) {
+          markAllPublicViews();
+        }
         if (REVOKES_OR_DROPS.test(stripped)) {
           certainGrants.revokeEverything();
           noteUnseenRevokes(revokesIn(doBlockBody(stripped)));
         }
+      }
+      if (DO_BLOCK.test(stripped) && addOnly) {
+        noteOutOfChainRemovals(invokerRemovalsIn(doBlockBody(stripped) ?? ''));
       }
       // A DO block that toggles RLS falls through to the RLS net below instead.
       if (DO_BLOCK.test(stripped) && !MENTIONS_RLS.test(text)) {
@@ -3509,6 +3809,100 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
   }
 
   /**
+   * The views SQL the replay does not follow may make stop running as the caller: those it names, and
+   * every view in `public` when an ALTER that removes `security_invoker` builds the view's name when it
+   * runs (`public.%I`, `' || name || '`, a name it cannot read).
+   */
+  function invokerRemovalsIn(code: string): { names: ObjectName[]; anyPublic: boolean } {
+    const names: ObjectName[] = [];
+    let anyPublic = false;
+    for (const alter of blockAlterStatements(code)) {
+      if (!blockViewOptions(alter.text).invokerRemoved) {
+        continue;
+      }
+      if (alter.name === undefined) {
+        anyPublic = true; // the whole name is built when the SQL runs (`%I.%I`, `' || name || '`)
+        continue;
+      }
+      if (!BUILT_NAME.test(alter.name) && !/^\s*(?:[.%']|\|\|)/.test(alter.text)) {
+        names.push(parseQualified(alter.name));
+        continue;
+      }
+      // Before `.%I` the name read is the schema; otherwise it is (part of) the name, and a schema built
+      // when the SQL runs (`"%s".v`) may be public too.
+      const schema = alter.text.trimStart().startsWith('.')
+        ? foldIdent(alter.name)
+        : parseQualified(alter.name).schema;
+      anyPublic ||= schema === 'public' || BUILT_NAME.test(schema);
+    }
+    return { names, anyPublic };
+  }
+
+  /** A view that may now run with its owner's rights: a GRANT on it is judged so. */
+  function markOwnerRights(view: Dependent | undefined): void {
+    if (view?.kind === 'view' && view.ownerRights === undefined) {
+      view.ownerRights = 'view';
+      sawOwnerRightsView = true;
+    }
+  }
+
+  function markAllPublicViews(): void {
+    for (const view of dependents.values()) {
+      if (view.name.schema === 'public') {
+        markOwnerRights(view);
+      }
+    }
+  }
+
+  /** A public view SQL outside the migration chain may make run with its owner's rights. */
+  function noteOutOfChainOwner(name: string, kind: OwnerRightsView['kind']): void {
+    const key = dependentKey('view', { schema: 'public', name });
+    if (kind === 'view') {
+      anyTimeOwnerViews.add(key); // the chain's view of that name, or one the chain renamed from it
+    }
+    // A materialized view one file makes does not hide a view another may have made under the name.
+    if (dependents.get(key)?.kind !== 'view' && outOfChainOwnerViews.get(name) !== 'view') {
+      outOfChainOwnerViews.set(name, kind);
+    }
+  }
+
+  function noteOutOfChainRemovals({
+    names,
+    anyPublic,
+  }: ReturnType<typeof invokerRemovalsIn>): void {
+    for (const view of names) {
+      if (view.schema === 'public') {
+        noteOutOfChainOwner(view.name, 'view');
+      }
+    }
+    anyTimeAllPublic ||= anyPublic;
+  }
+
+  /** A routine may run at any time: the views it may make run as their owner are marked at the end too. */
+  function noteRoutineRemovals(body: LiteralText, addOnly: AddOnlyScope | undefined): void {
+    if (!body.decoded) {
+      return;
+    }
+    const removals = invokerRemovalsIn(stripSqlComments(body.text));
+    if (addOnly) {
+      noteOutOfChainRemovals(removals);
+      return;
+    }
+    for (const view of removals.names) {
+      const key = dependentKey('view', view);
+      anyTimeOwnerViews.add(key);
+      markOwnerRights(dependents.get(key)); // now too: a later rename takes the mark along
+    }
+    if (removals.anyPublic) {
+      anyTimeAllPublic = true;
+      markAllPublicViews();
+    }
+    if (removals.names.length > 0 || removals.anyPublic) {
+      sawOwnerRightsView = true;
+    }
+  }
+
+  /**
    * A routine was defined. One whose body revokes may run at any time (a trigger, an API call): from here
    * on no schema-wide grant is certain. What else it may do counts where a statement calls it.
    */
@@ -3525,12 +3919,12 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
     if (!body.decoded || REVOKES.test(body.text)) {
       certainGrants.revokeEverything();
     }
-    if (
-      !body.decoded ||
-      MENTIONS_RLS.test(body.text) ||
-      runsUnknownSql(stripSqlComments(body.text))
-    ) {
+    const unknownSql = !body.decoded || runsUnknownSql(stripSqlComments(body.text));
+    if (unknownSql || MENTIONS_RLS.test(body.text)) {
       unseenEnableSeq = Number.POSITIVE_INFINITY;
+    }
+    if (unknownSql || MAY_CHANGE_VIEW.test(body.text)) {
+      unseenViewOptionSeq = Number.POSITIVE_INFINITY;
     }
   }
 
@@ -3715,10 +4109,44 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
     formerNames.delete(`public.${name}`);
   }
 
-  /** Re-key a renamed public table — its policies and grants follow it (PostgreSQL semantics). */
+  /**
+   * Is the public relation `name` certainly still there? Nothing the replay does not follow (a drop, a
+   * rename) and no `DROP … CASCADE` came after it was made: a CASCADE also drops inheritance children and
+   * typed tables, which the model keeps.
+   */
+  function certainlyThere(name: string): boolean {
+    const since = Math.max(unseenDropSeq, unseenViewOptionSeq, cascadeSeq);
+    const table = tables.get(name);
+    if (table) {
+      return table.createdSeq > since;
+    }
+    const view = publicView(name);
+    return view !== undefined && !view.mayBeDropped && view.seq > since;
+  }
+
+  /** The grants a view the replay saw dropped left under its name (see `viewDroppedAt`). */
+  function clearDroppedViewGrants(name: string): void {
+    const at = viewDroppedAt.get(name);
+    if (at !== undefined) {
+      grants.removeTableBefore('public', name, at);
+    }
+  }
+
+  /** The view in `public` a relation name stands for, unless a table has that name. */
+  function publicView(name: string): Dependent | undefined {
+    const view = dependents.get(`public.${name}`);
+    return view?.kind === 'view' && !tables.has(name) ? view : undefined;
+  }
+
+  /** Re-key a renamed public table — its policies and grants follow it (PostgreSQL semantics), as they
+   * follow a view. */
   function renameTable(from: string, to: string): void {
     const table = tables.get(from);
     if (!table) {
+      if (publicView(to) !== undefined) {
+        grants.renameTable('public', from, to);
+        revokeDoubts.renameTable('public', from, to);
+      }
       return;
     }
     tables.delete(from);
@@ -3733,13 +4161,16 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
     revokeDoubts.renameTable('public', from, to);
   }
 
-  /** `from` now goes by `to`: what depended on it under its old names still does. */
-  function noteRename(from: ObjectName, to: ObjectName): void {
-    const fromKey = `${from.schema}.${from.name}`;
-    const toKey = `${to.schema}.${to.name}`;
+  /**
+   * `from` now goes by `to`: what depended on it under its old names still does. A routine's names are
+   * kept apart from a relation's (see `dependentKey`), and a relation moves the view of that name.
+   */
+  function noteRename(from: ObjectName, to: ObjectName, kind: Dependent['kind'] = 'view'): void {
+    const fromKey = dependentKey(kind, from);
+    const toKey = dependentKey(kind, to);
     formerNames.set(toKey, { name: from, earlier: formerNames.get(fromKey) });
     formerNames.delete(fromKey);
-    const view = dependents.get(fromKey);
+    const view = kind === 'view' ? dependents.get(fromKey) : undefined;
     if (view?.kind === 'view') {
       dependents.delete(fromKey);
       view.name = to;
@@ -3747,11 +4178,11 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
     }
   }
 
-  /** An object's current name and every earlier one (see `formerNames`). */
-  function namesOf(name: ObjectName): ObjectName[] {
+  /** An object's current name and every earlier one (see `formerNames`): a relation's, or a routine's. */
+  function namesOf(name: ObjectName, kind: Dependent['kind'] = 'view'): ObjectName[] {
     const names = [name];
     for (
-      let former = formerNames.get(`${name.schema}.${name.name}`);
+      let former = formerNames.get(dependentKey(kind, name));
       former !== undefined;
       former = former.earlier
     ) {
@@ -3779,11 +4210,12 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
     name: ObjectName,
     overload: string,
     mentions: Mentions,
-  ): void {
-    const key = `${name.schema}.${name.name}`;
+    replaced = false,
+  ): Dependent {
+    const key = dependentKey(kind, name);
     const existing = dependents.get(key);
     const entry: Dependent =
-      existing?.kind === kind && kind === 'routine'
+      existing?.kind === kind && (kind === 'routine' || replaced)
         ? existing
         : { kind, seq, name, mentions: new Map() };
     entry.mentions.set(overload, mentions);
@@ -3791,6 +4223,7 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
     for (const mentioned of mentions.names) {
       addTo(dependentsByName, mentioned, entry);
     }
+    return entry;
   }
 
   /** Record what a RESTRICTIVE policy's expressions name. */
@@ -3828,11 +4261,19 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
   ): void {
     // First: in the chain, this forgets a dropped schema.
     const subjects = drop.kind === 'untracked' ? [] : cascadeSubjects(drop, addOnly);
-    if (policies.restrictive.size === 0) {
+    const followsViews = !addOnly && sawOwnerRightsView;
+    if (policies.restrictive.size === 0 && !followsViews) {
       return;
     }
     const direct = subjects.map((s) => s.label);
-    const reached = drop.kind === 'untracked' ? undefined : restrictiveReached(drop, subjects);
+    const reach = drop.kind === 'untracked' ? undefined : cascadeReach(drop, subjects);
+    for (const view of followsViews ? (reach?.views ?? []) : []) {
+      view.mayBeDropped = true;
+    }
+    if (policies.restrictive.size === 0) {
+      return;
+    }
+    const reached = reach?.policies;
     if (addOnly) {
       for (const policy of reached ?? []) {
         vacatedByFile.add(
@@ -3908,7 +4349,7 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
       })),
       ...drop.routines.map((name) => ({
         label: `${name.schema}.${name.name}()`,
-        names: namesOf(name),
+        names: namesOf(name, 'routine'),
       })),
       ...drop.columns.map(({ relation, column }) => ({
         label: `${relation.schema}.${relation.name}.${column}`,
@@ -3920,18 +4361,19 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
 
   /**
    * The RESTRICTIVE policies a CASCADE drop may take along: those that name one of `subjects`, or a view
-   * or routine dropped with them (added to `subjects` up to a fixpoint). A policy on a dropped table goes
-   * with it and is not one of them. Undefined once the drops of this replay cost more than
-   * MAX_CASCADE_LOOKUPS: the caller then reviews the drop without knowing what it reaches.
+   * or routine dropped with them (added to `subjects` up to a fixpoint), and those views. A policy on a
+   * dropped table goes with it and is not one of them. Undefined once the drops of this replay cost more
+   * than MAX_CASCADE_LOOKUPS: the caller then reviews the drop without knowing what it reaches.
    */
-  function restrictiveReached(
+  function cascadeReach(
     drop: Exclude<CascadeDrop, { kind: 'untracked' }>,
     subjects: CascadeSubject[],
-  ): ReadonlySet<MutablePolicy> | undefined {
+  ): { policies: ReadonlySet<MutablePolicy>; views: readonly Dependent[] } | undefined {
     // An unqualified name resolves through the search_path, which a dropped `public` or `extensions` was
-    // on: any RESTRICTIVE policy may have named something in it.
+    // on: any RESTRICTIVE policy may have named something in it. `cascadeSubjects` forgot the schema's own
+    // views; a view elsewhere that used it stays (fail closed).
     if (subjects.some((s) => s.schema === 'public' || s.schema === 'extensions')) {
-      return policies.restrictive;
+      return { policies: policies.restrictive, views: [] };
     }
     const dropped = drop.kind === 'objects' ? drop.relations : [];
     const policiesReached = new Set<MutablePolicy>();
@@ -3958,17 +4400,23 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
           cascadeLookups += dependent.mentions.size;
           if (
             !dependentsReached.has(dependent) &&
-            dependents.get(`${dependent.name.schema}.${dependent.name.name}`) === dependent &&
+            dependents.get(dependentKey(dependent.kind, dependent.name)) === dependent &&
             [...dependent.mentions.values()].some((m) => mayReference(m, subject))
           ) {
             dependentsReached.add(dependent);
             const { schema, name: own } = dependent.name;
-            subjects.push({ label: `${schema}.${own}`, names: namesOf(dependent.name) });
+            subjects.push({
+              label: `${schema}.${own}`,
+              names: namesOf(dependent.name, dependent.kind),
+            });
           }
         }
       }
     }
-    return policiesReached;
+    return {
+      policies: policiesReached,
+      views: [...dependentsReached].filter((d) => d.kind === 'view'),
+    };
   }
 
   /** `DROP SCHEMA … CASCADE`: every table, policy, grant and routine of the schema goes. */
@@ -4172,8 +4620,8 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
       }
       if (addOnly === undefined) {
         // What depended on the routine follows it (see `formerNames`), and so does what it depends on.
-        noteRename(from, to);
-        const mentions = dependents.get(fromKey)?.mentions.get(identity);
+        noteRename(from, to, 'routine');
+        const mentions = dependents.get(dependentKey('routine', from))?.mentions.get(identity);
         if (mentions !== undefined) {
           noteDependent('routine', to, identity, mentions);
         }
@@ -4238,11 +4686,14 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
     record: RecordUninterpreted,
     addOnly: AddOnlyScope | undefined,
     relation = 'table',
+    ifExists = false,
   ): void {
     const { schema, name } = parseQualified(target);
     if (schema === 'public' && addOnly?.doomed(name)) {
       return;
     }
+    // Written with its schema: in `public` whatever the search_path.
+    const qualified = /^\s*(?:"(?:[^"]|"")*"|[^."\s]+)\s*\./.test(target);
     const table = schema === 'public' ? tables.get(name) : undefined;
     // Out of chain, only a table this same file created may be narrowed (enabled, renamed, moved).
     const mayNarrow =
@@ -4344,14 +4795,40 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
         if (to !== undefined && mayNarrow) {
           partitions.move({ schema, name }, { schema, name: foldIdent(to) });
         }
-        if (to !== undefined && !addOnly) {
-          noteRename({ schema, name }, { schema, name: foldIdent(to) });
+        const renamedTo = to === undefined ? undefined : foldIdent(to);
+        // With IF EXISTS, a relation the model does not hold, renamed into a name it does, most likely was
+        // not there (else the name would not have been free): following it would give that relation the
+        // history of one the model never saw.
+        const holds = (relation: string) =>
+          tables.has(relation) || publicView(relation) !== undefined;
+        const skipped = ifExists && !holds(name) && renamedTo !== undefined && holds(renamedTo);
+        if (schema === 'public' && renamedTo !== undefined && renamedTo !== name && !addOnly) {
+          // PostgreSQL renames only into a free name, so a rename that ran leaves nothing under the new
+          // name from before: the relation the model held there, and the grants a dropped one left, are
+          // stale. One without IF EXISTS ran if the migration did; one with it, if the relation was
+          // certainly there. And the name is public's only if no search_path may have moved it.
+          if ((!ifExists || certainlyThere(name)) && (qualified || searchPathSeq < 0)) {
+            if (tables.has(renamedTo)) {
+              forgetTable(renamedTo);
+            }
+            if (publicView(renamedTo) !== undefined) {
+              dependents.delete(dependentKey('view', { schema, name: renamedTo }));
+            }
+            grants.removeTable('public', renamedTo);
+          } else {
+            clearDroppedViewGrants(renamedTo); // stale whether or not the rename ran
+          }
         }
-        if (schema === 'public' && to !== undefined) {
+        if (renamedTo !== undefined && !addOnly && !skipped) {
+          noteRename({ schema, name }, { schema, name: renamedTo });
+        }
+        if (schema === 'public' && renamedTo !== undefined && !skipped) {
+          // What moves in now has the name: its grants are no dropped view's.
+          viewDroppedAt.delete(renamedTo);
           if (mayNarrow) {
-            renameTable(name, foldIdent(to));
+            renameTable(name, renamedTo);
           } else if (table && addOnly) {
-            followRenameOutOfChain(table, foldIdent(to), loc, addOnly.file);
+            followRenameOutOfChain(table, renamedTo, loc, addOnly.file);
           }
         }
       } else if (/^rename (?!constraint )/.test(code)) {
@@ -4359,12 +4836,65 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
         if (from !== undefined && to !== undefined) {
           addTo(formerColumns, foldIdent(to), foldIdent(from));
         }
-      } else if (/^(?:set|reset) ?\(/.test(code) && /\bsecurity_invoker\b/.test(code)) {
+      } else if (
+        /^(?:set|reset) ?\(/.test(code) &&
+        /\b(?:security_invoker|check_option)\b/.test(code)
+      ) {
         // PostgreSQL takes a VIEW's options through ALTER TABLE too: the same RLS bypass as ALTER VIEW.
-        // An option list that cannot be read is treated as a removal (fail closed).
+        // An option list that cannot be read changes each option it mentions for the worse (fail closed).
         const options = firstGroup(raw);
-        if (options === undefined || dropsSecurityInvoker(code.startsWith('reset'), options)) {
+        const reset = code.startsWith('reset');
+        const view = dependents.get(`${schema}.${name}`);
+        const invokerNamed = /\bsecurity_invoker\b/.test(code);
+        if (invokerNamed && (options === undefined || dropsSecurityInvoker(reset, options))) {
           recordInvokerRemoved(record, schema, name);
+          if (view?.kind === 'view' && !addOnly) {
+            view.ownerRights ??= 'view';
+            sawOwnerRightsView = true;
+            view.optionsSeq = seq;
+          } else if (addOnly && schema === 'public') {
+            noteOutOfChainOwner(name, 'view');
+          }
+        } else if (
+          options !== undefined &&
+          view?.kind === 'view' &&
+          !addOnly &&
+          invokerSetting(options) === 'invoker'
+        ) {
+          view.ownerRights = undefined;
+          view.optionsSeq = seq;
+        }
+        // A view made to run as the caller in the same statement is one, whatever the model knew of it;
+        // otherwise only one the model has followed since SQL it does not follow last could change it.
+        const runsAsCaller =
+          options !== undefined &&
+          ((!reset && invokerSetting(options) === 'invoker') ||
+            (view?.kind === 'view' &&
+              view.ownerRights === undefined &&
+              !view.mayBeDropped &&
+              (view.optionsSeq ?? view.seq) > unseenViewOptionSeq));
+        if (/\bcheck_option\b/.test(code)) {
+          // Loosened unless the option it gets is known and at least the one it had.
+          const listed =
+            options === undefined ? undefined : reset ? 'none' : checkOptionIn(options);
+          const next = listed === 'absent' ? undefined : listed;
+          const had =
+            view?.kind === 'view' &&
+            !view.mayBeDropped &&
+            view.check !== undefined &&
+            view.check.seq > unseenViewOptionSeq
+              ? view.check.value
+              : undefined;
+          if (
+            // Unknown before: it may have had the most, so only `cascaded` keeps it.
+            (next === undefined || CHECK_RANK[next] < CHECK_RANK[had ?? 'cascaded']) &&
+            !runsAsCaller
+          ) {
+            recordCheckOptionLoosened(record, schema, name);
+          }
+          if (view?.kind === 'view' && !addOnly) {
+            view.check = next === undefined ? undefined : { value: next, seq };
+          }
         }
       } else if (/^set schema /.test(code)) {
         const to = new RegExp(`^set\\s+schema\\s+(${IDENT})$`, 'i').exec(raw)?.[1];
@@ -4500,7 +5030,9 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
           }
           const relation = dependents.get(`${target.schema}.${table}`);
           const onView =
-            relation?.kind === 'view' && relation.seq > Math.max(unseenDropSeq, cascadeSeq);
+            relation?.kind === 'view' &&
+            relation.seq > Math.max(unseenDropSeq, cascadeSeq) &&
+            !(target.schema === 'public' && tables.has(table));
           for (const role of parsed.grantees) {
             if (target.schema === 'public' && target.kind === 'all-tables' && !addOnly) {
               const tableLevel = parsed.privileges.filter((p) => !parsed.columns?.has(p));
@@ -4679,7 +5211,7 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
     privileges: readonly TablePrivilege[],
     outOfChain: boolean,
   ): void {
-    const table = tables.get(name);
+    const table = tables.get(name) ?? publicView(name);
     for (const bound of outOfChain ? [certainGrants] : [certainGrants, possibleGrants]) {
       for (const role of roles) {
         if (name === '*') {
@@ -4761,6 +5293,23 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
     }
   }
 
+  // What a routine or SQL outside the chain may do to a view's options, it may do at any time: to the view
+  // under the name it gave, or under any name that view has had since.
+  for (const [key, view] of dependents) {
+    for (
+      let f: FormerName | undefined = { name: view.name, earlier: formerNames.get(key) };
+      f !== undefined && view.kind === 'view';
+      f = f.earlier
+    ) {
+      if (anyTimeOwnerViews.has(dependentKey('view', f.name))) {
+        markOwnerRights(view);
+        break;
+      }
+    }
+  }
+  if (anyTimeAllPublic) {
+    markAllPublicViews();
+  }
   const allGrants = grants.all();
   const publicUsageRevoked = publicUsage.lostByCallers();
   return {
@@ -4770,9 +5319,10 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
       allGrants.filter((g) => g.schema === 'public'),
       revokeDoubts,
     ).map((g) => g.info),
-    schemaGrantCoverage: certainGrants.coverage(tables),
-    schemaGrantReach: possibleGrants.coverage(tables),
+    schemaGrantCoverage: certainGrants.coverage(withPublicViews(tables, dependents, true)),
+    schemaGrantReach: possibleGrants.coverage(withPublicViews(tables, dependents, false)),
     ...(publicUsageRevoked !== undefined ? { publicUsageRevoked } : {}),
+    ...ownerRightsViewsOf(dependents, tables, formerNames, outOfChainOwnerViews),
     otherSchemaGrants: finalizeGrants(
       allGrants.filter((g) => g.schema !== 'public'),
       revokeDoubts,
@@ -5099,6 +5649,90 @@ function finalizeGrants(
     };
     byKey.set(key, item);
     out.push(item);
+  }
+  return out;
+}
+
+/**
+ * {@link RlsModel.ownerRightsViews}, as a spread: absent when there is none. A view SQL outside the
+ * migration chain creates, of a name the migrations give nothing (and each later name the chain gave it), is
+ * listed as one that may not exist.
+ */
+function ownerRightsViewsOf(
+  dependents: ReadonlyMap<string, Dependent>,
+  tables: ReadonlyMap<string, unknown>,
+  formerNames: ReadonlyMap<string, FormerName>,
+  outOfChain: ReadonlyMap<string, OwnerRightsView['kind']>,
+): { ownerRightsViews?: ReadonlyMap<string, OwnerRightsView> } {
+  const publicFormerNames = (name: string): string[] => {
+    const former: string[] = [];
+    for (let f = formerNames.get(`public.${name}`); f !== undefined; f = f.earlier) {
+      if (f.name.schema === 'public') {
+        former.push(f.name.name);
+      }
+    }
+    return former;
+  };
+  const views = new Map<string, OwnerRightsView>();
+  for (const d of dependents.values()) {
+    const { schema, name } = d.name;
+    if (d.ownerRights === undefined || schema !== 'public' || tables.has(name)) {
+      continue;
+    }
+    views.set(name, {
+      kind: d.ownerRights,
+      formerNames: publicFormerNames(name),
+      mayBeDropped: d.mayBeDropped === true,
+    });
+  }
+  // The SQL may have run before the chain renamed the name it gave: the later names count too. Indexed
+  // once, by earlier name (each chain of earlier names is one object's).
+  const laterByFormer = new Map<string, Set<string>>();
+  for (const [key, first] of outOfChain.size > 0 ? formerNames : []) {
+    if (!key.startsWith('public.') || key.endsWith('()')) {
+      continue;
+    }
+    for (let f: FormerName | undefined = first; f !== undefined; f = f.earlier) {
+      if (f.name.schema === 'public') {
+        addTo(laterByFormer, f.name.name, key.slice('public.'.length));
+      }
+    }
+  }
+  for (const [name, kind] of outOfChain) {
+    for (const each of [name, ...(laterByFormer.get(name) ?? [])]) {
+      if (!views.has(each) && !tables.has(each) && !dependents.has(`public.${each}`)) {
+        views.set(each, {
+          kind,
+          formerNames: publicFormerNames(each),
+          mayBeDropped: true,
+          outOfChain: true,
+        });
+      }
+    }
+  }
+  return views.size > 0 ? { ownerRightsViews: views } : {};
+}
+
+/**
+ * The relations a schema-wide grant covers in `public`: the tables, and the views by their name now. The
+ * certain bound leaves out a view a CASCADE may have dropped (and something else re-created).
+ */
+function withPublicViews(
+  tables: ReadonlyMap<string, object>,
+  dependents: ReadonlyMap<string, Dependent>,
+  certain: boolean,
+): ReadonlyMap<string, object> {
+  const out = new Map<string, object>(tables);
+  for (const d of dependents.values()) {
+    const { schema, name } = d.name;
+    if (
+      d.kind === 'view' &&
+      schema === 'public' &&
+      !tables.has(name) &&
+      !(certain && d.mayBeDropped)
+    ) {
+      out.set(name, d);
+    }
   }
   return out;
 }

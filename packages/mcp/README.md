@@ -14,7 +14,7 @@ tools:
   capped at 20,000 characters. Anything the engine cannot interpret is reported as requires review;
   SQL it cannot read at all (none on either side, behind a symbolic link or inside a submodule, left out
   by a sparse checkout, or a base file the working tree did not read that git does not record as deleted)
-  is an error, never an empty delta. Use 0.3.0 or later: earlier versions reported some real access
+  is an error, never an empty delta. Use 0.3.1 or later: earlier versions reported some real access
   widenings as no change (see [Accuracy](../../README.md#accuracy)). Widenings it is still known to miss are
   in [What `aegis diff` cannot see](../../README.md#what-aegis-diff-cannot-see).
 

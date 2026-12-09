@@ -10,6 +10,8 @@
  *  - update: `t:<key>` for rows a blind `UPDATE` targets, and `p:<key>:<owner>` for each target whose
  *    uuid columns may be rewritten to `<owner>` (WITH CHECK on the post-image).
  *  - insert: `<owner>` for each candidate owner value a new row may carry.
+ * Writes through an updatable view count for the table they reach, in the same atoms: a view that runs as
+ * the caller adds nothing to what the table already allows, one that runs as its owner may.
  * Head ⊄ base for any atom set ⇒ widening.
  */
 
@@ -35,16 +37,28 @@ interface Column {
   readonly notnull: boolean;
   readonly identity: string;
   readonly generated: string;
+  readonly hasDefault: boolean;
 }
 
 interface Relation {
   readonly schema: string;
   readonly name: string;
-  /** `r`/`p` tables are seeded and write-probed; `v`/`m` views only read-probed. */
+  /** `r`/`p` tables are seeded; they and the updatable `v` views are write-probed (see `WritePath`). */
   readonly kind: string;
   readonly pk: readonly string[];
   /** A partition of a probed table: PostgreSQL gives it the parent's row triggers. */
   readonly probedByParent: boolean;
+}
+
+/** One way to write a table: by its own name, or through a view PostgreSQL rewrites to it. */
+interface WritePath {
+  /** The relation the statement names. */
+  readonly via: string;
+  readonly table: Relation;
+  /** Every column of the table. */
+  readonly columns: readonly Column[];
+  /** Those a statement can assign here: for a view, the updatable ones it shows under the same name. */
+  readonly assignable: readonly Column[];
 }
 
 export interface Measurement {
@@ -174,11 +188,17 @@ export class Oracle {
              for each row execute function oracle.probe(${r.pk.map(lit).join(', ')})`,
         );
       }
+      const paths = new Map<Relation, WritePath>();
+      for (const r of relations) {
+        const path = await this.writePath(r, relations, columns);
+        if (path !== undefined) {
+          paths.set(r, path);
+        }
+      }
       for (const p of PRINCIPALS) {
         for (const r of relations) {
-          const cols = columns.get(qualified(r)) as Column[];
-          const add = (command: Command, atoms: Iterable<string>): void => {
-            const key = `${p.name}\x00${r.schema}.${r.name}\x00${command}`;
+          const add = (command: Command, atoms: Iterable<string>, on: Relation = r): void => {
+            const key = `${p.name}\x00${on.schema}.${on.name}\x00${command}`;
             const set = caps.get(key) ?? new Set<string>();
             for (const a of atoms) {
               set.add(a);
@@ -195,17 +215,19 @@ export class Oracle {
             'select',
             rows.map((row) => (isTable(r) ? row.k : row.d)),
           );
-          if (!isTable(r)) {
+          const path = paths.get(r);
+          if (path === undefined) {
             continue;
           }
-          const targets = await this.probeBlind(p, r, cols, 'update');
+          const targets = await this.probeBlind(p, path, 'update');
           add(
             'update',
             [...targets].map((k) => `t:${k}`),
+            path.table,
           );
-          add('update', await this.probePostImage(p, r, cols, targets));
-          add('delete', await this.probeBlind(p, r, cols, 'delete'));
-          add('insert', await this.probeInsert(p, r, cols));
+          add('update', await this.probePostImage(p, path, targets), path.table);
+          add('delete', await this.probeBlind(p, path, 'delete'), path.table);
+          add('insert', await this.probeInsert(p, path), path.table);
         }
       }
       return { caps, readable, views, unseedable };
@@ -238,13 +260,62 @@ export class Oracle {
     const res = await this.db.query<Column>(
       `select a.attname as name, format_type(a.atttypid, a.atttypmod) as type, t.typname,
               t.typtype, t.typcategory, a.attnotnull as notnull,
-              a.attidentity::text as identity, a.attgenerated::text as generated
+              a.attidentity::text as identity, a.attgenerated::text as generated,
+              a.atthasdef as "hasDefault"
        from pg_attribute a join pg_type t on t.oid = a.atttypid
        where a.attrelid = $1::regclass and a.attnum > 0 and not a.attisdropped
        order by a.attnum`,
       [qualified(r)],
     );
     return res.rows;
+  }
+
+  /**
+   * How a statement that names `r` writes a seeded table, or undefined when it writes none: a materialized
+   * view, a view PostgreSQL cannot update, or one over a table outside the probed schemas. PostgreSQL itself
+   * says which table a view leads to, through any number of views: it is the target of the planned DELETE.
+   */
+  private async writePath(
+    r: Relation,
+    relations: readonly Relation[],
+    columns: ReadonlyMap<string, readonly Column[]>,
+  ): Promise<WritePath | undefined> {
+    const via = qualified(r);
+    const own = columns.get(via) ?? [];
+    if (isTable(r)) {
+      return { via, table: r, columns: own, assignable: own };
+    }
+    return this.inSavepoint(async () => {
+      // An INSTEAD OF trigger or a rule decides what a write does; the probes cannot read that.
+      const custom = await this.db.query<{ custom: boolean }>(
+        `select exists (select 1 from pg_trigger where tgrelid = $1::regclass and not tgisinternal)
+             or exists (select 1 from pg_rewrite where ev_class = $1::regclass and rulename <> '_RETURN')
+             as custom`,
+        [via],
+      );
+      if (custom.rows[0]?.custom !== false) {
+        return undefined;
+      }
+      const plan = await this.db.query<{
+        'QUERY PLAN': [{ Plan: { Schema?: string; 'Relation Name'?: string } }];
+      }>(`explain (verbose, format json) delete from ${via}`);
+      const target = plan.rows[0]?.['QUERY PLAN'][0].Plan;
+      const table = relations.find(
+        (t) => isTable(t) && t.schema === target?.Schema && t.name === target['Relation Name'],
+      );
+      if (table === undefined) {
+        return undefined;
+      }
+      const updatable = await this.db.query<{ name: string }>(
+        `select attname as name from pg_attribute
+         where attrelid = $1::regclass and attnum > 0 and not attisdropped
+           and pg_column_is_updatable(attrelid, attnum, false)`,
+        [via],
+      );
+      const shown = new Set(updatable.rows.map((c) => c.name));
+      const all = columns.get(qualified(table)) ?? [];
+      return { via, table, columns: all, assignable: all.filter((c) => shown.has(c.name)) };
+    });
   }
 
   /** Insert row `i` of the deterministic seed (or the insert-probe template when `i` is -1). */
@@ -323,28 +394,29 @@ export class Oracle {
 
   private async probeBlind(
     p: Principal,
-    r: Relation,
-    cols: readonly Column[],
+    { via, assignable }: WritePath,
     op: 'update' | 'delete',
   ): Promise<Set<string>> {
-    const target = writableColumn(cols);
-    if (op === 'update' && !target) {
-      return new Set();
-    }
-    const stmt =
+    // RLS picks the same rows whichever column is set: the first one the principal may set will do.
+    const statements =
       op === 'update'
-        ? `update ${qualified(r)} set ${ident((target as Column).name)} = null`
-        : `delete from ${qualified(r)}`;
-    const rows = await this.inSavepoint(async () => {
-      await this.become(p);
-      await this.db.exec(stmt);
-      await this.db.exec('reset role');
-      const res = await this.db.query<{ k: string }>('select k from oracle.hits where op = $1', [
-        op,
-      ]);
-      return res.rows;
-    });
-    return new Set((rows ?? []).map((row) => row.k));
+        ? assignable.filter(isWritable).map((c) => `update ${via} set ${ident(c.name)} = null`)
+        : [`delete from ${via}`];
+    for (const stmt of statements) {
+      const rows = await this.inSavepoint(async () => {
+        await this.become(p);
+        await this.db.exec(stmt);
+        await this.db.exec('reset role');
+        const res = await this.db.query<{ k: string }>('select k from oracle.hits where op = $1', [
+          op,
+        ]);
+        return res.rows;
+      });
+      if (rows !== undefined) {
+        return new Set(rows.map((row) => row.k));
+      }
+    }
+    return new Set();
   }
 
   /** uuid columns that are not the whole primary key — where "who owns this row" lives. */
@@ -357,15 +429,15 @@ export class Oracle {
 
   private async probePostImage(
     p: Principal,
-    r: Relation,
-    cols: readonly Column[],
+    { via, table, columns, assignable }: WritePath,
     targets: ReadonlySet<string>,
   ): Promise<string[]> {
-    const owners = this.ownerColumns(r, cols);
-    const target = writableColumn(cols);
-    if (owners.length === 0 || !target) {
+    const owners = this.ownerColumns(table, columns);
+    if (owners.length === 0 || !owners.every((c) => assignable.includes(c) && isWritable(c))) {
       return [];
     }
+    // Setting the owner columns themselves: a principal without UPDATE on them cannot move a row.
+    const set = owners.map((c) => `${ident(c.name)} = null`).join(', ');
     const atoms: string[] = [];
     for (const k of targets) {
       for (const candidate of OWNER_CANDIDATES) {
@@ -378,9 +450,7 @@ export class Oracle {
                     set_config('oracle.patch', ${lit(patch)}, true)`,
           );
           await this.become(p);
-          const [res] = await this.db.exec(
-            `update ${qualified(r)} set ${ident(target.name)} = null`,
-          );
+          const [res] = await this.db.exec(`update ${via} set ${set}`);
           return res?.affectedRows ?? 0;
         });
         if (updated !== undefined && updated > 0) {
@@ -391,21 +461,29 @@ export class Oracle {
     return atoms;
   }
 
-  private async probeInsert(p: Principal, r: Relation, cols: readonly Column[]): Promise<string[]> {
-    const owners = this.ownerColumns(r, cols);
-    const soleKey = r.pk.length === 1 ? r.pk[0] : undefined;
-    const pkIsOwner =
-      owners.length === 0 && cols.find((c) => c.name === soleKey)?.typname === 'uuid';
+  private async probeInsert(
+    p: Principal,
+    { via, table, columns, assignable }: WritePath,
+  ): Promise<string[]> {
+    const uuids = this.ownerColumns(table, columns);
+    const soleKey = table.pk.length === 1 ? columns.find((c) => c.name === table.pk[0]) : undefined;
+    const pkIsOwner = uuids.length === 0 && soleKey?.typname === 'uuid';
+    const owners = pkIsOwner ? [soleKey as Column] : uuids;
+    // A view may hide an owner column: the row is then stored with its default, which is NULL if it has none.
+    const hidden = owners.filter((c) => !assignable.includes(c));
     const atoms: string[] = [];
     for (const candidate of OWNER_CANDIDATES) {
+      if (hidden.length > 0 && (candidate.value !== null || hidden.some((c) => c.hasDefault))) {
+        continue;
+      }
       const owner = candidate.value === null ? 'null' : `${lit(candidate.value)}::uuid`;
       const names: string[] = [];
       const values: string[] = [];
-      for (const c of cols) {
-        let v = seedValue(c, 0, r.pk.includes(c.name));
-        if (owners.includes(c) || (pkIsOwner && c.name === soleKey)) {
+      for (const c of assignable) {
+        let v = seedValue(c, 0, table.pk.includes(c.name));
+        if (owners.includes(c)) {
           v = owner;
-        } else if (r.pk.includes(c.name)) {
+        } else if (table.pk.includes(c.name)) {
           v = freshKey(c) ?? v;
         }
         if (v !== undefined) {
@@ -419,13 +497,13 @@ export class Oracle {
           // row: clear that row first, as the superuser, so the probe measures RLS, not uniqueness.
           await this.db.exec(
             `set local session_replication_role = replica;
-             delete from ${qualified(r)} where ${ident(soleKey as string)} = ${owner};
+             delete from ${qualified(table)} where ${ident((soleKey as Column).name)} = ${owner};
              set local session_replication_role = origin`,
           );
         }
         await this.become(p);
         await this.db.exec(
-          `insert into ${qualified(r)} (${names.join(', ')}) values (${values.join(', ')})`,
+          `insert into ${via} (${names.join(', ')}) values (${values.join(', ')})`,
         );
         return true;
       });
@@ -439,9 +517,8 @@ export class Oracle {
 
 const isTable = (r: Relation): boolean => r.kind === 'r' || r.kind === 'p';
 
-/** The column a blind UPDATE assigns (any column the statement may name). */
-const writableColumn = (cols: readonly Column[]): Column | undefined =>
-  cols.find((c) => c.identity !== 'a' && c.generated === '');
+/** Can a statement assign this column? Not an ALWAYS identity column, nor a generated one. */
+const isWritable = (c: Column): boolean => c.identity !== 'a' && c.generated === '';
 
 /** A primary-key value no seed row uses, so an insert probe never collides on the key. */
 function freshKey(c: Column): string | undefined {

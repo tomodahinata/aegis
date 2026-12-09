@@ -63,6 +63,18 @@ describe('ALTER of a view, a materialized view or a foreign table', () => {
     ['alter view public.v rename column a to b;', []],
     ['alter view public.v alter column a set default 1;', []],
     ['alter view public.v set (security_invoker = true);', []],
+    // A view the migrations never created may run as its owner: a looser check option is reviewed.
+    ['alter view public.v reset (check_option);', ['view:high']],
+    ['alter table public.v set (check_option = local);', ['view:high']],
+    ['alter view public.v set (check_option = "local");', ['view:high']],
+    ['alter view public.v set (check_option = $x$cascaded$x$);', []],
+    // A backslash escape is not decoded: an option the model cannot read counts as loosened.
+    ["alter view public.v set (check_option = e'cascad\\145');", ['view:high']],
+    ['alter view private.v reset (check_option);', ['view:notice']],
+    ['alter view public.v set (check_option = cascaded);', []],
+    ['alter view public.v set (security_invoker = true, check_option = local);', []],
+    // An option list that cannot be read: each option it names counts as changed for the worse.
+    ['alter view public.v set (check_option = local;', ['view:high']],
     ['alter foreign table public.f add column x int;', []],
   ])('%s', (sql, expected) => {
     expect(review(sql)).toEqual(expected);

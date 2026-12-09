@@ -14,6 +14,7 @@ import { REVIEW_MODEL_CASES } from './corpus-review-model';
 import { REVIEW_PREDICATE_CASES } from './corpus-review-predicate';
 import { REVIEW_PROCEDURAL_CASES } from './corpus-review-procedural';
 import { REVIEW_TABLES_AND_GRANTS_CASES } from './corpus-review-tables-and-grants';
+import { VIEW_CASES } from './corpus-views';
 
 export interface OracleCase {
   readonly id: string;
@@ -453,6 +454,7 @@ export const CORPUS_FAMILIES: readonly (readonly OracleCase[])[] = [
   REVIEW_FAIL_OPEN_CASES,
   REVIEW_TABLES_AND_GRANTS_CASES,
   REVIEW_CERTAINTY_CASES,
+  VIEW_CASES,
 ];
 
 export const ORACLE_CORPUS: readonly OracleCase[] = CORPUS_FAMILIES.flat();
