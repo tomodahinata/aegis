@@ -37,10 +37,26 @@ too.
 `ratelimit/missing-on-ai-route` · `env/public-secret` · `env/secret-in-client` ·
 `supabase/service-role-outside-admin` · `csrf/missing-origin-check` · intraprocedural taint rules for
 injection · and the `rls/*` SQL family (`rls/table-without-rls`, `rls/policy-not-owner-scoped`,
-`rls/anon-writable`, `rls/anon-table-grant`, `rls/security-definer-search-path`, …, and the low-confidence
-review prompt `rls/unanalyzed-access-sql` for high-severity access SQL the model could not interpret). See
-[`docs/coverage.md`](../../docs/coverage.md) for the complete, generated rule registry and what each rule
-does not detect.
+`rls/anon-writable`, `rls/anon-table-grant`, `rls/security-definer-search-path`, `rls/security-definer-view`,
+`rls/materialized-view-in-api`, …, and the low-confidence review prompt `rls/unanalyzed-access-sql` for
+high-severity access SQL the model could not interpret). See [`docs/coverage.md`](../../docs/coverage.md) for
+the complete, generated rule registry and what each rule does not detect.
+
+**Views that bypass RLS.** `rls/security-definer-view` and `rls/materialized-view-in-api` are static
+counterparts of Supabase's linter checks 0010 `security_definer_view` and 0016 `materialized_view_in_api`,
+for views in `public` only: the lints check every schema the Data API exposes, and these rules do not report a
+view in another one. For a view without `security_invoker`, PostgreSQL checks the tables it reads against
+the view's owner, not the caller (a materialized view stores rows read with its owner's rights), so the RLS of
+those tables does not apply: only the view's own grants decide who gets in, and the rules weigh them. A grant
+of SELECT (or ALL) to `anon`, `authenticated` or `PUBLIC` that these migrations certainly made is reported at
+high confidence; a view they neither grant nor revoke at medium confidence, worded as a condition on the
+project's default privileges, which the migrations do not show. A view is reported while INSERT, UPDATE or
+DELETE stays open even with SELECT revoked — the one point where the rule is stricter than lint 0010. What
+lowers a finding's confidence, and which REVOKE clears it, is listed in
+[`docs/coverage.md`](../../docs/coverage.md#rules). `security_invoker` makes reads and automatic updates run
+as the caller, but a `DO INSTEAD` rule on the view still writes with its owner's rights and a
+`SECURITY DEFINER` `INSTEAD OF` trigger with its definer's, and a view with `security_invoker` is not reported
+even then.
 
 **Which SQL files are replayed.** The `rls/*` rules read `supabase/migrations/**` and `supabase/schemas/**`.
 In a migrations directory with versioned files (`<version>_name.sql`), only those top-level files are

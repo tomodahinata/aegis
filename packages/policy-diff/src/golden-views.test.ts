@@ -212,13 +212,17 @@ describe('a GRANT on a view the base already has running with its owner’s righ
     }
     // An unqualified name after the search_path may have moved off public is not public's.
     const APP = `${Y} create schema app; create table app.x (id int);`;
-    for (const [base, change] of [
-      [APP, `${OPEN} set search_path to app; alter table x rename to y;`],
-      [APP, `${OPEN} select set_config('search_path', 'app', false); alter table x rename to y;`],
-      [`${APP} set search_path to app;`, `${OPEN} alter table x rename to y;`],
-    ] as const) {
-      expect(brief(base, change), change).toContain('widening/high y');
+    for (const change of [
+      `${OPEN} set search_path to app; alter table x rename to y;`,
+      `${OPEN} select set_config('search_path', 'app', false); alter table x rename to y;`,
+      `${OPEN} do $$ begin set search_path to app; end $$; alter table x rename to y;`,
+    ]) {
+      expect(brief(APP, change), change).toContain('widening/high y');
     }
+    // CONTROL the Supabase CLI resets the session before each migration file: a search_path an earlier file
+    // set does not reach the next one, where the bare name is public's as if no file had set it.
+    const RENAME = `${OPEN} alter table x rename to y;`;
+    expect(brief(`${APP} set search_path to app;`, RENAME)).toEqual(brief(APP, RENAME));
   });
 
   it('a table created at the name of a dropped view holds none of its grants', () => {
@@ -371,17 +375,18 @@ describe('a GRANT on a view the base already has running with its owner’s righ
     ).toEqual(['widening/high m']);
   });
 
-  it('a CREATE OR REPLACE after SQL that may have dropped the view makes it anew: the grants it had do not count', () => {
+  it('a CREATE OR REPLACE after SQL that may have dropped the view may make it anew: what it had is not certain', () => {
     const ALL = 'grant select on all tables in schema public to anon;';
     const replace = 'create or replace view public.v as select id, status from public.t;';
     for (const unseen of [
       "create type public.x as enum ('a'); drop type public.x cascade;",
       "do $$ begin execute 'drop view public.v'; end $$;",
     ]) {
+      // A new relation holds none of it; the one from before may still hold it: the GRANT is reviewed, high.
       expect(
         brief(`${V} ${ALL} ${unseen} ${replace}`, 'grant select on public.v to anon;'),
         unseen,
-      ).toEqual(['widening/high v']);
+      ).toEqual(['requires-review/high v']);
     }
     // CONTROL a CREATE OR REPLACE keeps the view and the grant the role held.
     expect(brief(`${V} ${ALL} ${replace}`, 'grant select on public.v to anon;')).toEqual([]);
@@ -609,6 +614,47 @@ describe('a GRANT on a view the base already has running with its owner’s righ
     expect(brief(`${T} ${ALL} create view public.v as select id from public.t;`, ALL)).toEqual([
       'widening/high v',
     ]);
+  });
+
+  it('a CREATE OR REPLACE after code that may do anything keeps the view and what a schema-wide grant gave it', () => {
+    const ALL = 'grant select on all tables in schema public to anon, authenticated;';
+    const EXEC =
+      'create or replace function public.exec_sql(sql text) returns void language plpgsql as $$ begin execute sql; end $$;';
+    const replace = 'create or replace view public.v as select id, status from public.t;';
+    // Never called, the routine changed nothing: PostgreSQL keeps the view's ACL through the replace.
+    expect(
+      brief(`${V} ${ALL} ${EXEC} ${replace}`, 'grant select on public.v to authenticated;'),
+    ).toEqual([]);
+    // …and a schema-wide grant before a replace in the same change still names the view it reaches.
+    const wide = added(
+      `${V} ${EXEC}`,
+      `grant select on all tables in schema public to anon; ${replace}`,
+    ).find((d) => d.table === '*');
+    expect(wide?.severity).toBe('high');
+    expect(wide?.summary).toContain('which reaches the view public.v');
+  });
+
+  it('a schema-wide GRANT reaches a view moved into public, and one IF NOT EXISTS left alone', () => {
+    const MOVED = `${T} create schema app; create view app.v as select id from public.t; alter view app.v set schema public;`;
+    const wide = added(MOVED, 'grant select on all tables in schema public to anon;').find(
+      (d) => d.table === '*',
+    );
+    expect(wide?.severity).toBe('high');
+    expect(wide?.summary).toContain('which reaches the view public.v');
+    // What the role already held through it is not a GRANT added.
+    expect(
+      brief(
+        `${MOVED} grant select on all tables in schema public to anon;`,
+        'grant select on public.v to anon;',
+      ),
+    ).toEqual([]);
+    const M = 'create materialized view if not exists public.m as select id from public.t;';
+    expect(
+      brief(
+        `${T} ${M} grant select on all tables in schema public to anon; ${M}`,
+        'grant select on public.m to anon;',
+      ),
+    ).toEqual([]);
   });
 
   it('a materialized view only reads: SELECT is high, a write stays a notice', () => {

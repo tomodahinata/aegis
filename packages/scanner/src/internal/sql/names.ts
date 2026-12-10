@@ -34,6 +34,15 @@ export function foldIdent(raw: string): string {
   return t.replace(/[A-Z]+/g, (upper) => upper.toLowerCase());
 }
 
+/**
+ * A folded name as SQL text that reads back as the same name: as is when it is a plain lower-case word,
+ * double-quoted otherwise (`"Feed"`, `"my view"`). Meant to follow a schema and a dot (`public.<name>`),
+ * where PostgreSQL takes any keyword as a name, so a reserved word such as `order` needs no quotes there.
+ */
+export function quoteIdent(name: string): string {
+  return /^[a-z_][a-z0-9_$]*$/.test(name) ? name : `"${name.replace(/"/g, '""')}"`;
+}
+
 /** Split a qualified name on the dots that are OUTSIDE quotes. */
 function splitDots(raw: string): string[] {
   const parts: string[] = [];
@@ -58,6 +67,11 @@ function splitDots(raw: string): string[] {
   }
   parts.push(current);
   return parts.map((p) => p.trim());
+}
+
+/** Is the name written with its schema (`public.v`, `"my schema".v`), not bare (`v`)? */
+export function isQualified(raw: string): boolean {
+  return splitDots(raw).length >= 2;
 }
 
 /** Schema-qualified object name → its folded parts. Unqualified ⇒ schema 'public' (the PG default). */

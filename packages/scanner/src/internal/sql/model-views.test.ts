@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildRlsModel, type RlsModel } from './model';
+import { buildRlsModel, type OwnerRightsView, type RlsModel } from './model';
 
 const model = (...files: string[]): RlsModel =>
   buildRlsModel(
@@ -13,6 +13,16 @@ const owners = (...files: string[]) =>
       `${v.kind}${v.formerNames.length > 0 ? ` (was ${v.formerNames.join(', ')})` : ''}${v.mayBeDropped ? '?' : ''}`,
     ]),
   );
+/** An owner-rights view without its `loc` and `access`, which their own tests below pin. */
+const identity = ({ kind, formerNames, mayBeDropped, outOfChain, unsure }: OwnerRightsView) => ({
+  kind,
+  formerNames,
+  mayBeDropped,
+  ...(outOfChain ? { outOfChain } : {}),
+  ...(unsure ? { unsure } : {}),
+});
+const identities = (views: RlsModel['ownerRightsViews']) =>
+  Object.fromEntries([...(views ?? [])].map(([name, view]) => [name, identity(view)]));
 /** The severities of the reviews that name the check option. */
 const checks = (...files: string[]): string[] =>
   model(...files)
@@ -128,13 +138,13 @@ describe('RlsModel.ownerRightsViews', () => {
 
   it('holds what SQL outside the migration chain may make run as its owner', () => {
     const outOfChain = (text: string, chain = T) =>
-      Object.fromEntries(
+      identities(
         buildRlsModel([
           { path: '/r/supabase/migrations/0001_m.sql', text: chain },
           { path: '/r/supabase/migrations/manual/feed.sql', text },
-        ]).ownerRightsViews ?? [],
+        ]).ownerRightsViews,
       );
-    const unseen = { formerNames: [], mayBeDropped: true, outOfChain: true };
+    const unseen = { formerNames: [], mayBeDropped: true, outOfChain: true, unsure: true };
     expect(outOfChain('create view public.feed as select * from public.t;')).toEqual({
       feed: { kind: 'view', ...unseen },
     });
@@ -150,8 +160,8 @@ describe('RlsModel.ownerRightsViews', () => {
         ),
       ).sort(),
     ).toEqual(['feed', 'feed2']);
-    // The chain's view, replaced or altered out of the chain.
-    const chainView = { v: { kind: 'view', formerNames: [], mayBeDropped: false } };
+    // The chain's view, replaced or altered out of the chain: only that SQL makes it run as its owner.
+    const chainView = { v: { kind: 'view', formerNames: [], mayBeDropped: false, unsure: true } };
     for (const text of [
       'create or replace view public.v as select * from public.t;',
       'alter view public.v reset (security_invoker);',
@@ -170,19 +180,19 @@ describe('RlsModel.ownerRightsViews', () => {
       'create or replace view public.v as select * from public.t;',
     ]) {
       expect(outOfChain(text, `${INVOKER} alter view public.v rename to w;`), text).toEqual({
-        w: { kind: 'view', formerNames: ['v'], mayBeDropped: false },
+        w: { kind: 'view', formerNames: ['v'], mayBeDropped: false, unsure: true },
         v: { kind: 'view', ...unseen },
       });
     }
     // Two files that may each have run: a materialized view one makes does not hide the view the other
     // may have made under the name, whichever comes first.
     const twoFiles = (a: string, b: string) =>
-      Object.fromEntries(
+      identities(
         buildRlsModel([
           { path: '/r/supabase/migrations/0001_m.sql', text: T },
           { path: '/r/supabase/migrations/manual/a.sql', text: a },
           { path: '/r/supabase/migrations/manual/b.sql', text: b },
-        ]).ownerRightsViews ?? [],
+        ]).ownerRightsViews,
       );
     const FEED_VIEW = 'create view public.feed as select * from public.t;';
     const FEED_MV = 'create materialized view public.feed as select id from public.t;';
@@ -246,6 +256,213 @@ describe('RlsModel.ownerRightsViews', () => {
     ).toEqual({ v: 'view?' });
     // CONTROL a routine that keeps it running as the caller.
     expect(owners(INVOKER, fix('alter view public.v set (security_invoker = true)'))).toEqual({});
+  });
+});
+
+describe('OwnerRightsView.loc and .unsure', () => {
+  /** Each owner-rights view's `file:line` (files are one per argument), and `?` when it is unsure. */
+  const where = (...files: string[]) =>
+    Object.fromEntries(
+      [...(model(...files).ownerRightsViews ?? [])].map(([name, v]) => [
+        name,
+        `${/000(\d)_m\.sql$/.exec(v.loc.file)?.[1]}:${v.loc.line}${v.unsure ? '?' : ''}`,
+      ]),
+    );
+  const REPLACE = 'create or replace view public.v as select id, user_id from public.t;';
+
+  it('points at the statement that made it run as its owner', () => {
+    expect(where(V)).toEqual({ v: '1:2' });
+    // A replace without WITH drops security_invoker; an ALTER that removes it.
+    expect(where(INVOKER, REPLACE)).toEqual({ v: '2:1' });
+    expect(where(INVOKER, 'alter view public.v reset (security_invoker);')).toEqual({ v: '2:1' });
+    expect(where(INVOKER, 'alter table public.v set (security_invoker = off);')).toEqual({
+      v: '2:1',
+    });
+    // Dropped and made again: the new one.
+    expect(
+      where(V, 'drop view public.v; create view public.v as select id from public.t;'),
+    ).toEqual({ v: '2:1' });
+  });
+
+  it('keeps the first place while it stays one: a replace, a repeated ALTER, a rename', () => {
+    expect(where(V, REPLACE)).toEqual({ v: '1:2' });
+    expect(where(V, 'alter view public.v reset (security_invoker);')).toEqual({ v: '1:2' });
+    expect(where(V, 'alter view public.v rename to feed;')).toEqual({ feed: '1:2' });
+  });
+
+  it('is unsure where only SQL the replay does not follow made it one, until a statement it reads does', () => {
+    const BLOCK =
+      'do $$ begin alter view public.v reset (security_invoker); exception when others then null; end $$;';
+    const ROUTINE =
+      'create function public.fix() returns void language plpgsql as $f$ begin alter view public.v reset (security_invoker); end $f$;';
+    expect(where(INVOKER, BLOCK)).toEqual({ v: '2:1?' });
+    expect(where(INVOKER, ROUTINE)).toEqual({ v: '2:1?' });
+    expect(where(INVOKER, BLOCK, 'alter view public.v reset (security_invoker);')).toEqual({
+      v: '3:1',
+    });
+    expect(where(INVOKER, BLOCK, REPLACE)).toEqual({ v: '3:1' });
+  });
+
+  it('is unsure where such SQL may have changed its options after the statement read', () => {
+    const MAY_SET =
+      "do $$ begin execute 'alter view public.v set (security_invoker = true)'; end $$;";
+    expect(where(V, MAY_SET)).toEqual({ v: '1:2?' });
+    for (const code of [
+      "do $$ begin execute 'create or replace view public.v with (security_invoker = on) as select * from public.t'; end $$;",
+      "do $$ declare n text := 'v'; begin execute format('alter view public.%I set (security_invoker = true)', n); end $$;",
+      "do $$ begin execute format('alter view public.v set (security_invoker = %L)', current_setting('app.invoker')); end $$;",
+      'create function public.fix() returns void language plpgsql as $f$ begin alter view public.v set (security_invoker = true); end $f$;',
+      'do $$ declare q text; begin select cmd into q from public.cfg limit 1; execute q; end $$;',
+    ]) {
+      expect(where(V, code), code).toEqual({ v: '1:2?' });
+    }
+    // CONTROL SQL that names another view, or sets the option false, or does not touch views at all.
+    for (const code of [
+      "do $$ begin execute 'alter view public.w set (security_invoker = true)'; end $$;",
+      "do $$ begin execute 'alter view public.v set (security_invoker = false)'; end $$;",
+      "do $$ begin execute 'create or replace view public.w with (security_invoker = true) as select 1'; end $$;",
+      "do $$ declare r record; begin for r in select p.oid::regprocedure as sig from pg_proc p loop execute format('alter function %s set search_path = %L', r.sig, ''); end loop; end $$;",
+      "do $$ begin execute 'alter extension pg_net set schema extensions'; end $$;",
+    ]) {
+      expect(where(V, code), code).toEqual({ v: '1:2' });
+    }
+    // CONTROL made after it: the replay read the last word on how it runs.
+    expect(where(T, MAY_SET, 'create view public.v as select * from public.t;')).toEqual({
+      v: '3:1',
+    });
+  });
+
+  it('runs as its owner again, unsure, where a ROLLBACK undoes what made it run as the caller', () => {
+    for (const undone of [
+      'begin; alter view public.v set (security_invoker = true); rollback;',
+      'begin; create or replace view public.v with (security_invoker = true) as select * from public.t; rollback;',
+    ]) {
+      expect(where(V, undone), undone).toEqual({ v: '2:1?' });
+    }
+    // CONTROL a view the rolled-back range itself made is gone with it.
+    expect(
+      where(
+        T,
+        'begin; create view public.w with (security_invoker = true) as select * from public.t; rollback;',
+      ),
+    ).toEqual({});
+  });
+
+  it('is unsure after an ALTER of a bare name the search_path may resolve to another view', () => {
+    expect(
+      where(V, 'set search_path to private; alter view v set (security_invoker = true);'),
+    ).toEqual({ v: '1:2?' });
+    // A RESET there leaves this one running as its owner only maybe.
+    expect(
+      where(INVOKER, 'set search_path to private; alter view v reset (security_invoker);'),
+    ).toEqual({ v: '2:1?' });
+    // CONTROL in the next file the session is reset: the bare name is public's.
+    expect(
+      where(V, 'set search_path to private;', 'alter view v set (security_invoker = true);'),
+    ).toEqual({});
+    // CONTROL written with its schema, it is that view.
+    expect(
+      where(V, 'set search_path to private; alter view public.v set (security_invoker = true);'),
+    ).toEqual({});
+  });
+
+  it('a materialized view is never unsure of how it runs, only maybe gone', () => {
+    const MV = `${T} create materialized view public.m as select * from public.t;`;
+    const flags = (...files: string[]) => {
+      const m = model(...files).ownerRightsViews?.get('m');
+      return m && `${m.unsure ? 'unsure ' : ''}${m.mayBeGone ? 'gone' : ''}`.trim();
+    };
+    expect(
+      flags(
+        MV,
+        'create function public.fix() returns void language plpgsql as $f$ begin alter view public.other set (security_invoker = on); end $f$;',
+      ),
+    ).toBe('');
+    expect(
+      flags(
+        MV,
+        'do $$ begin drop materialized view if exists public.m; exception when others then null; end $$;',
+      ),
+    ).toBe('gone');
+    expect(
+      flags(
+        MV,
+        'create function public.run_it(s text) returns void language plpgsql as $f$ begin execute s; end $f$;',
+      ),
+    ).toBe('gone');
+    // A routine's DROP may run at any time: a later view of the name, or one renamed from it, too.
+    expect(
+      flags(
+        T,
+        'create function public.reset() returns void language plpgsql as $f$ begin drop materialized view public.m; end $f$;',
+        'create materialized view public.m as select * from public.t;',
+      ),
+    ).toBe('gone');
+  });
+
+  it('is maybe gone wherever SQL the replay does not follow may drop, rename or move it', () => {
+    const MV = `${T} create materialized view public.m as select * from public.t;`;
+    const gone = (...files: string[]) => model(...files).ownerRightsViews?.get('m')?.mayBeGone;
+    const script = (text: string) =>
+      buildRlsModel([
+        { path: '/r/supabase/migrations/0001_m.sql', text: MV },
+        { path: '/r/supabase/migrations/archive/x.sql', text },
+      ]).ownerRightsViews?.get('m')?.mayBeGone;
+    // A script outside the chain, at any time.
+    expect(script('drop materialized view public.m;')).toBe(true);
+    expect(script('alter materialized view public.m rename to m_old;')).toBe(true);
+    expect(
+      script('create schema archive; alter materialized view public.m set schema archive;'),
+    ).toBe(true);
+    // An event trigger, which may run anything on any DDL.
+    expect(
+      gone(MV, 'create event trigger et on ddl_command_end execute function public.f();'),
+    ).toBe(true);
+    for (const code of [
+      'do $$ begin alter materialized view public.m rename to m_old; exception when others then null; end $$;',
+      'create function public.f() returns void language plpgsql as $f$ begin alter materialized view public.m set schema archive; end $f$;',
+      'do $$ begin drop materialized view if exists public.a, public.m; exception when others then null; end $$;',
+      "do $$ declare n int := 1; begin execute 'drop materialized view if exists m_' || n; end $$;",
+      "do $$ declare n text := 'm'; begin execute format('alter materialized view public.%I rename to x', n); end $$;",
+      "do $$ begin execute 'alter schema public rename to old_public'; end $$;",
+    ]) {
+      expect(gone(MV, code), code).toBe(true);
+    }
+    // CONTROL a name built in another schema, and a rename or move of anything other than a relation.
+    for (const code of [
+      "do $$ declare n text := 'm'; begin execute format('drop materialized view if exists private.%I', n); end $$;",
+      "do $$ begin execute 'alter extension pg_trgm set schema extensions'; end $$;",
+      'do $$ begin alter function public.f() rename to g; exception when others then null; end $$;',
+      "do $$ begin alter type public.st rename value 'a' to 'b'; exception when others then null; end $$;",
+      'do $$ begin alter table public.t rename column id to key; exception when others then null; end $$;',
+      "do $$ declare r record; begin for r in select tablename from pg_tables loop execute format('alter table public.%I enable row level security', r.tablename); end loop; end $$;",
+    ]) {
+      expect(gone(MV, code), code).toBeUndefined();
+    }
+    expect(script('alter function public.f() set schema extensions;')).toBeUndefined();
+  });
+
+  it('a bare name created after the file moved the search_path off public may not be in public', () => {
+    const flags = (...files: string[]) => {
+      const v = model(...files).ownerRightsViews?.get('v');
+      return v && { mayBeGone: v.mayBeGone };
+    };
+    for (const view of [
+      'create view v as select * from public.t;',
+      'create materialized view v as select * from public.t;',
+    ]) {
+      expect(flags(T, `create schema private; set search_path to private; ${view}`), view).toEqual({
+        mayBeGone: true,
+      });
+      // CONTROL a path that keeps public first, a name written with its schema, or the next file.
+      expect(flags(T, `set search_path to public, extensions; ${view}`), view).toEqual({
+        mayBeGone: undefined,
+      });
+      expect(flags(T, 'set search_path to private;', view), view).toEqual({ mayBeGone: undefined });
+    }
+    expect(
+      flags(T, 'set search_path to private; create view public.v as select * from public.t;'),
+    ).toEqual({ mayBeGone: undefined });
   });
 });
 

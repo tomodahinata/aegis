@@ -42,6 +42,9 @@ const SURFACED: Readonly<Record<Kind, boolean>> = {
   'grant-statement': false,
   // Deliberate postures (68 / 60 / 13 of 198 repos): a definer view, a public bucket, Supabase's own
   // default privileges. The diff reviews every change to them; the scan reports each table they expose.
+  // A view that runs with its owner's rights is reported by `rls/security-definer-view` and
+  // `rls/materialized-view-in-api`, weighed by who can reach it — repeating its record here would add a
+  // second, unweighed finding for the same view (and one even where both API roles are revoked).
   view: false,
   'storage-bucket': false,
   'default-privileges': false,
