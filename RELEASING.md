@@ -167,6 +167,13 @@ if the CLI version it names does not install from npm yet, all of them fail. To 
 the previous `v1.x.y` tag. Give every release a new `v1.x.y` tag (never re-point one); cut `v2` only for a breaking
 change to the Action's inputs or outputs.
 
+The repository ruleset **"Action version tags (v*)"** guards `refs/tags/v*`: only a repository admin may create,
+move or delete such a tag (admins bypass it, and each bypass is logged under the ruleset's insights). The
+`GITHUB_TOKEN` of a workflow — including the publish job, which has `contents: write` — cannot touch them, so a
+compromised job cannot repoint `v1` for every consumer. If step 3's push is rejected with "Repository rule
+violations", you are not pushing with an admin credential; do not disable the ruleset to get it through. The
+`@aegiskit/*` tags are outside it and stay the publish job's to create.
+
 ## Listing the MCP server in the MCP Registry
 
 `packages/mcp/server.json` is the registry manifest; `packages/mcp/package.json` carries the matching
