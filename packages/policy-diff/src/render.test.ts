@@ -1,7 +1,7 @@
 import { buildRlsModel } from '@aegiskit/scanner';
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
-import { type AccessDelta, type DeltaKind, diffAccess } from './diff';
+import { type AccessDelta, type DeltaKind, diffAccess, summarizeDeltas } from './diff';
 import { COMMENT_MARKER, HELP_URL, renderDeltaMarkdown } from './render';
 
 const model = (sql: string) =>
@@ -546,5 +546,90 @@ describe('renderDeltaMarkdown hardMaxChars', () => {
     const md = renderDeltaMarkdown(deltas, { hardMaxChars: 2_000, overflowHint: 'a\n<!--\rb' });
     expect(noteOf(md)).toMatch(/ rows in all\)\. a <!-- b$/);
     expect(md.split('\n').at(-1)).toBe(FOOTER);
+  });
+});
+
+describe('renderDeltaMarkdown headline', () => {
+  const row = (kind: DeltaKind, severity: AccessDelta['severity']): AccessDelta => ({
+    kind,
+    severity,
+    schema: 'public',
+    table: 't',
+    change: { type: 'rls-disabled' },
+    summary: 's',
+    transitions: [],
+    fingerprint: `${kind}-${severity}`,
+  });
+  const headline = (deltas: readonly AccessDelta[]): string =>
+    renderDeltaMarkdown(deltas)
+      .split('\n')
+      .find((line) => line.startsWith('**') || / (narrowing|neutral)\.$/.test(line)) ?? '';
+
+  it('puts the high count on the verdict that has it: a high review beside notice widenings', () => {
+    // An owner-rights view granted to anon and authenticated: two notice grant widenings and one
+    // high review.
+    const deltas = [
+      row('widening', 'notice'),
+      row('widening', 'notice'),
+      row('requires-review', 'high'),
+    ];
+    expect(headline(deltas)).toBe(
+      '**2 access-widening changes**, **1 requiring review** (1 high).',
+    );
+  });
+
+  it('real engine output: a new owner-rights view granted to anon and authenticated', () => {
+    const t = `create table public.t (id uuid primary key, user_id uuid);
+      alter table public.t enable row level security;
+      create policy own on public.t for select to authenticated using (auth.uid() = user_id);`;
+    const deltas = diffAccess(
+      model(t),
+      model(`${t} create view public.v as select * from public.t;
+        grant select on public.v to anon, authenticated;`),
+    );
+    expect(headline(deltas)).toBe(
+      '**2 access-widening changes**, **1 requiring review** (1 high).',
+    );
+  });
+
+  it('shows the high count when only reviews are high', () => {
+    expect(headline([row('requires-review', 'high')])).toBe('**1 requiring review** (1 high).');
+  });
+
+  it('keeps the wording for high widenings and for notice-only diffs', () => {
+    expect(headline([row('widening', 'high'), row('widening', 'high')])).toBe(
+      '**2 access-widening changes** (2 high).',
+    );
+    expect(headline([row('widening', 'notice'), row('requires-review', 'notice')])).toBe(
+      '**1 access-widening change**, **1 requiring review**.',
+    );
+  });
+
+  it('the high counts in the headline add up to the high-severity widenings and reviews (property)', () => {
+    const kinds: readonly DeltaKind[] = ['widening', 'narrowing', 'neutral', 'requires-review'];
+    fc.assert(
+      fc.property(
+        fc.array(fc.record({ kind: fc.constantFrom(...kinds), high: fc.boolean() }), {
+          minLength: 1,
+          maxLength: 12,
+        }),
+        (specs) => {
+          const deltas = specs.map((s) => row(s.kind, s.high ? 'high' : 'notice'));
+          const line = headline(deltas);
+          const counts = [...line.matchAll(/\((\d+) high\)/g)].map((m) => Number(m[1]));
+          const expected = summarizeDeltas(deltas).high;
+          expect(counts.reduce((a, b) => a + b, 0)).toBe(expected);
+          // Each count follows its own verdict and equals that verdict's high rows.
+          for (const [segment, kind] of [
+            [/access-widening changes?\*\*(?: \((\d+) high\))?/, 'widening'],
+            [/requiring review\*\*(?: \((\d+) high\))?/, 'requires-review'],
+          ] as const) {
+            const m = line.match(segment);
+            const own = deltas.filter((d) => d.kind === kind && d.severity === 'high').length;
+            if (m) expect(Number(m[1] ?? 0)).toBe(own);
+          }
+        },
+      ),
+    );
   });
 });
