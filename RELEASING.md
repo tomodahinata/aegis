@@ -27,9 +27,12 @@ bumps and CHANGELOG entries. While it stays open, nothing is on npm. The moment 
 (`version`, `publish`) install only the Changesets CLI and its ~40 lockfile-pinned dependencies (frozen lockfile,
 `--ignore-scripts`, no workspace packages, no cache), so no build tool or install script runs where a write or
 OIDC token exists. Build tools run in `pack`, which can write nothing. `publish` trusts nothing `pack` uploaded
-until a step that runs only bash, jq and tar has checked it: every entry of the packed plan must equal the plan
-`select-mode` computed (names, versions, tags, order), and every tarball must be a plain `.tgz` whose manifest
-names that package and version. This narrows what a compromised dependency could reach; it is not a sandbox —
+until a step that runs only bash, jq, tar and coreutils has checked it: every entry of the packed plan must equal
+the plan `select-mode` computed (names, versions, tags, order); every tarball must hold only regular files and
+directories under `package/` (no dot segments, no duplicates, no tar warning), and its `package.json` must name
+that package and version with `publishConfig` exactly `{"access": "public"}` (a tarball's `publishConfig` is npm
+config in the job that holds the OIDC token). The step then re-packs each tarball from the checked files, so npm
+reads only what was checked. This narrows what a compromised dependency could reach; it is not a sandbox —
 what `pack` builds is what ships, so CI on the pull request stays the gate for that.
 `packages/cli/src/release-pipeline.test.ts` pins these properties.
 

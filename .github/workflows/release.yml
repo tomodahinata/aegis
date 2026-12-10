@@ -11,9 +11,10 @@ name: Release
 # Changesets CLI and its lockfile-pinned dependencies (frozen lockfile, --ignore-scripts, no cache, no workspace
 # package): no build tool and no install script runs where a write token or an OIDC token exists. Build tools
 # run in `pack`, which can write nothing; `publish` trusts nothing `pack` uploads until a step that runs only
-# bash, jq and tar has checked it against the plan select-mode computed. This narrows what a compromised
-# dependency can reach; it is not a sandbox — what `pack` builds is what ships, and CI on the pull request
-# remains the gate for that. packages/cli/src/release-pipeline.test.ts pins these properties.
+# bash, jq, tar and coreutils has checked it against the plan select-mode computed and re-packed each tarball
+# from the checked files (see that step). This narrows what a compromised dependency can reach; it is not a
+# sandbox — what `pack` builds is what ships, and CI on the pull request remains the gate for that.
+# packages/cli/src/release-pipeline.test.ts pins these properties.
 #
 # Publishing is TOKENLESS via npm Trusted Publishing (OIDC). Every @aegiskit/* package's Trusted Publisher
 # names tomodahinata/aegis · release.yml with no environment: keep this filename, and do not give `publish`
@@ -169,6 +170,15 @@ jobs:
         with:
           install: changesets-cli
 
+      # `pack` sets its own outputs: an id list (`1,2`) would make download-artifact write each artifact into a
+      # directory named after it. Accept a single number only.
+      - name: Check the artifact ids
+        env:
+          PLAN_ID: ${{ needs.select-mode.outputs.publish-plan-artifact-id }}
+          PACK_ID: ${{ needs.pack.outputs.pack-dir-artifact-id }}
+        run: |
+          [[ "$PLAN_ID" =~ ^[0-9]+$ && "$PACK_ID" =~ ^[0-9]+$ ]] || { echo "::error::artifact ids must be numbers"; exit 1; }
+
       # select-mode's plan comes from a CLI-only job; the packed directory comes from `pack`, which ran the
       # build. Both are downloaded by id (immutable artifacts of this run; a digest mismatch fails the step).
       - name: Download select-mode's publish plan
@@ -182,36 +192,62 @@ jobs:
           artifact-ids: ${{ needs.pack.outputs.pack-dir-artifact-id }}
           path: ${{ runner.temp }}/changeset-pack
 
-      # Nothing from `pack` reaches the CLI unchecked. Its publish-plan.json decides what pnpm runs (a path that
-      # is not a .tgz makes pnpm publish a directory, lifecycle scripts included), so: every entry, without its
-      # tarball, must equal select-mode's plan (names, versions, tags, access, order), and every tarball must be
-      # a plain file under packages/ whose manifest names that package and version. Only bash, jq and tar run.
+      # Nothing from `pack` reaches npm without this step. Its publish-plan.json decides what pnpm runs (a path
+      # that is not a .tgz makes pnpm publish a directory, lifecycle scripts included), and a tarball's manifest
+      # is npm config (publishConfig can set a proxy for the OIDC token exchange). So: every plan entry, without
+      # its tarball, must equal select-mode's plan; every tarball must list only regular files and directories
+      # under package/ (no ".", ".." or empty segment, no duplicate, no tar warning); its extracted package.json
+      # must name the planned package and version with publishConfig exactly {"access":"public"}; and the
+      # tarball is then re-created from the checked files, so npm reads only what was checked, whatever its
+      # parser does with an odd archive. Only bash, jq, tar, find and coreutils run.
       - name: Check the packed tarballs against the plan
         env:
           PLANNED: ${{ runner.temp }}/planned/publish-plan.json
           PACK_DIR: ${{ runner.temp }}/changeset-pack
+          WORK_DIR: ${{ runner.temp }}/checked
         run: |
           set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
           packed="$PACK_DIR/publish-plan.json"
           for f in "$PLANNED" "$packed"; do
-            [ -f "$f" ] && [ ! -L "$f" ] || { echo "::error::missing or not a regular file: $f"; exit 1; }
+            [ -f "$f" ] && [ ! -L "$f" ] || fail "missing or not a regular file: $f"
           done
-          [ ! -L "$PACK_DIR/packages" ] || { echo "::error::packages/ is a symbolic link"; exit 1; }
+          [ ! -L "$PACK_DIR/packages" ] || fail "packages/ is a symbolic link"
           jq -e --slurpfile want "$PLANNED" '
             .version == $want[0].version and
             ([.plan[] | map(del(.tarball))] == $want[0].plan)
-          ' "$packed" > /dev/null || { echo "::error::the packed plan differs from select-mode's plan"; exit 1; }
+          ' "$packed" > /dev/null || fail "the packed plan differs from select-mode's plan"
+          mkdir -p "$WORK_DIR"
           jq -r '.plan[][] | select(.kind == "publish") | [.name, .version, (.tarball.path // "")] | @tsv' "$packed" |
             while IFS=$'\t' read -r name version path; do
-              [[ "$path" =~ ^packages/[A-Za-z0-9._-]+\.tgz$ ]] || { echo "::error::unexpected tarball path: $path"; exit 1; }
+              [[ "$path" =~ ^packages/[A-Za-z0-9._-]+\.tgz$ ]] || fail "unexpected tarball path: $path"
               file="$PACK_DIR/$path"
-              [ -f "$file" ] && [ ! -L "$file" ] || { echo "::error::not a regular file: $path"; exit 1; }
-              got="$(tar -xOzf "$file" package/package.json | jq -r '.name + "@" + .version')"
-              [ "$got" = "$name@$version" ] || { echo "::error::$path holds $got, planned $name@$version"; exit 1; }
-              echo "checked $name@$version"
+              [ -f "$file" ] && [ ! -L "$file" ] || fail "not a regular file: $path"
+              listing="$(tar -tzvf "$file" 2> "$WORK_DIR/tar.err")" || fail "$path: tar cannot list it"
+              [ ! -s "$WORK_DIR/tar.err" ] || fail "$path: tar warned: $(head -c 300 "$WORK_DIR/tar.err")"
+              awk '{ print substr($1, 1, 1) }' <<< "$listing" | grep -qv '^[-d]$' && fail "$path: holds something other than files and directories"
+              names="$(tar -tzf "$file")"
+              while IFS= read -r member; do
+                [[ "$member" =~ ^package(/[A-Za-z0-9@._+-]+)*/?$ ]] || fail "$path: unexpected member name: $member"
+                [[ "/$member" != *"/./"* && "/$member" != *"/../"* && "/$member" != */. && "/$member" != */.. ]] || fail "$path: dot segment in $member"
+              done <<< "$names"
+              [ -z "$(sort <<< "$names" | uniq -d)" ] || fail "$path: duplicate members"
+              [ "$(grep -cx 'package/package.json' <<< "$names")" = 1 ] || fail "$path: needs exactly one package/package.json"
+              dir="$WORK_DIR/$name@$version"
+              mkdir -p "$dir"
+              tar -xzf "$file" -C "$dir" --no-same-owner 2> "$WORK_DIR/tar.err" || fail "$path: tar cannot extract it"
+              [ ! -s "$WORK_DIR/tar.err" ] || fail "$path: tar warned while extracting: $(head -c 300 "$WORK_DIR/tar.err")"
+              [ -z "$(find "$dir" ! -type f ! -type d -print -quit)" ] || fail "$path: extracted something other than files and directories"
+              jq -e --arg name "$name" --arg version "$version" '
+                .name == $name and .version == $version and .publishConfig == {"access": "public"}
+              ' "$dir/package/package.json" > /dev/null || fail "$path: package.json is not $name@$version with publishConfig {\"access\":\"public\"}"
+              # Files only, sorted, like `pnpm pack` writes them.
+              (cd "$dir" && find package -type f | LC_ALL=C sort) > "$WORK_DIR/files"
+              tar -czf "$file" -C "$dir" --no-recursion --owner=0 --group=0 --numeric-owner -T "$WORK_DIR/files"
+              echo "checked and re-packed $name@$version"
             done
 
-      # Publishes the checked directory: dependency-ordered chunks, each tarball handed to `pnpm publish`, which
+      # Publishes the checked, re-packed tarballs: dependency-ordered chunks, each handed to `pnpm publish`, which
       # passes a .tgz straight to `npm publish` (OIDC + provenance); no install or lifecycle script runs (and
       # ignore-scripts is set as a second layer). Versions already on npm are skipped, so "Re-run failed jobs"
       # is safe; a re-run tags and releases only what it publishes itself (see RELEASING.md). Then one tag per

@@ -60,6 +60,18 @@ const CLI_ONLY_INSTALL = 'pnpm install --frozen-lockfile --ignore-scripts --prod
 // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression, matched as written
 const SETUP_CACHE = "cache: ${{ inputs.install == 'ci' && 'pnpm' || '' }}";
 const CHECK_STEP = 'name: Check the packed tarballs against the plan';
+const ID_STEP = 'name: Check the artifact ids';
+// biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression, matched as written
+const PACK_DIR = '${{ runner.temp }}/changeset-pack';
+/** Lines the check step cannot lose without losing a check (see the step's comment in release.yml). */
+const CHECK_LINES = [
+  'jq -e --slurpfile want', // the packed plan equals select-mode's plan
+  'tar -tzvf', // the listing: regular files and directories only
+  'tar.err', // any tar warning fails (a lone zero block hides members from tar, not from npm)
+  'uniq -d', // no duplicate members
+  '.publishConfig == {"access": "public"}', // publishConfig is npm config in the OIDC job
+  '--no-recursion', // re-packed from the checked files, so npm reads only those
+];
 const PUBLISH_SCRIPT =
   // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression, matched as written
   'script: pnpm exec changeset publish --from-pack-dir ${{ runner.temp }}/changeset-pack';
@@ -146,6 +158,14 @@ function usesOf(job: string): string[] {
   );
 }
 
+/** A job's steps, each as its text: a step starts at `- ` six spaces in. */
+function stepsOf(job: string): string[] {
+  return job.split(/^(?= {6}- )/m).filter((step) => step.startsWith('      - '));
+}
+
+const stepName = (step: string): string =>
+  /name:\s*(.+)/.exec(step)?.[1]?.trim() ?? usesOf(step)[0] ?? '?';
+
 /** What breaks "only the publish job mints an OIDC token; write-capable jobs run no project code". */
 function oidcViolations(workflow: string): string[] {
   const { top, jobs } = splitWorkflow(workflow);
@@ -193,12 +213,41 @@ function oidcViolations(workflow: string): string[] {
         `${PUBLISH_JOB}: passes pack-dir-artifact-id (the CLI would read it unchecked)`,
       );
     }
-    const check = publish.indexOf(CHECK_STEP);
-    const script = publish.indexOf(PUBLISH_SCRIPT);
-    if (check < 0 || script < 0 || check > script) {
+    const steps = stepsOf(publish);
+    const idStep = steps.findIndex((step) => step.includes(ID_STEP));
+    const firstDownload = steps.findIndex(
+      (step) => usesOf(step)[0] === 'actions/download-artifact',
+    );
+    const checkStep = steps.findIndex((step) => step.includes(CHECK_STEP));
+    const publishStep = steps.findIndex((step) => usesOf(step)[0] === 'changesets/action/publish');
+    if (idStep < 0 || firstDownload < 0 || idStep > firstDownload) {
+      violations.push(`${PUBLISH_JOB}: must check the artifact ids before downloading`);
+    }
+    if (checkStep < 0 || publishStep < 0 || checkStep > publishStep) {
       violations.push(
         `${PUBLISH_JOB}: must check the packed tarballs, then publish the checked copy`,
       );
+    }
+    // A check that can be skipped or ignored checks nothing.
+    for (const index of [idStep, checkStep, publishStep]) {
+      const step = steps[index];
+      if (step !== undefined && /^\s*(?:if|continue-on-error):/m.test(step)) {
+        violations.push(
+          `${PUBLISH_JOB}: \`${stepName(step)}\` must not have if: or continue-on-error`,
+        );
+      }
+    }
+    const check = steps[checkStep] ?? '';
+    for (const line of CHECK_LINES.filter((l) => checkStep >= 0 && !check.includes(l))) {
+      violations.push(`${PUBLISH_JOB}: the check step lost \`${line}\``);
+    }
+    // The directory checked, the directory downloaded into and the directory published must be one.
+    const sameDir =
+      check.includes(`PACK_DIR: ${PACK_DIR}`) &&
+      steps.some((step) => step.includes(`path: ${PACK_DIR}`)) &&
+      (steps[publishStep] ?? '').includes(PUBLISH_SCRIPT);
+    if (checkStep >= 0 && publishStep >= 0 && !sameDir) {
+      violations.push(`${PUBLISH_JOB}: download, check and publish must use ${PACK_DIR}`);
     }
   }
   return violations;
@@ -285,10 +334,16 @@ const PUBLISH_OK = `  publish:
       contents: write
       id-token: write
     steps:
-${SETUP}      - uses: actions/download-artifact@0000000 # v8
+${SETUP}      - ${ID_STEP}
+        run: echo ids
+      - uses: actions/download-artifact@0000000 # v8
+        with:
+          path: ${PACK_DIR}
       - ${CHECK_STEP}
+        env:
+          PACK_DIR: ${PACK_DIR}
         run: |
-          set -euo pipefail
+${CHECK_LINES.map((line) => `          true # ${line}`).join('\n')}
           jq -e . "$PLAN" > /dev/null
       - uses: changesets/action/publish@0000000 # v2
         with:
@@ -396,11 +451,53 @@ describe('release pipeline checks fire on a synthetic violation', () => {
       ),
     ).toEqual([
       'publish: passes pack-dir-artifact-id (the CLI would read it unchecked)',
-      'publish: must check the packed tarballs, then publish the checked copy',
+      `publish: download, check and publish must use ${PACK_DIR}`,
     ]);
     expect(oidcViolations(withPublish(PUBLISH_OK.replace(`- ${CHECK_STEP}`, '- name: x')))).toEqual(
       ['publish: must check the packed tarballs, then publish the checked copy'],
     );
+  });
+
+  it('flags a check that can be skipped, ignored, weakened or pointed elsewhere', () => {
+    expect(
+      oidcViolations(
+        withPublish(
+          PUBLISH_OK.replace(
+            `- ${CHECK_STEP}\n`,
+            `- ${CHECK_STEP}\n        continue-on-error: true\n`,
+          ),
+        ),
+      ),
+    ).toEqual([
+      'publish: `Check the packed tarballs against the plan` must not have if: or continue-on-error',
+    ]);
+    expect(
+      oidcViolations(
+        withPublish(
+          PUBLISH_OK.replace(
+            '      - uses: changesets/action/publish@0000000 # v2\n',
+            '      - uses: changesets/action/publish@0000000 # v2\n        if: always()\n',
+          ),
+        ),
+      ),
+    ).toEqual(['publish: `changesets/action/publish` must not have if: or continue-on-error']);
+    expect(
+      oidcViolations(
+        withPublish(
+          PUBLISH_OK.replace('          true # .publishConfig == {"access": "public"}\n', ''),
+        ),
+      ),
+    ).toEqual(['publish: the check step lost `.publishConfig == {"access": "public"}`']);
+    expect(
+      oidcViolations(
+        withPublish(PUBLISH_OK.replace(`PACK_DIR: ${PACK_DIR}`, 'PACK_DIR: /tmp/other')),
+      ),
+    ).toEqual([`publish: download, check and publish must use ${PACK_DIR}`]);
+    expect(
+      oidcViolations(
+        withPublish(PUBLISH_OK.replace(`      - ${ID_STEP}\n        run: echo ids\n`, '')),
+      ),
+    ).toEqual(['publish: must check the artifact ids before downloading']);
   });
 
   it('flags a missing job and a layout it cannot read', () => {
