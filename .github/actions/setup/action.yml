@@ -1,8 +1,19 @@
-# Shared toolchain for every CI job: pnpm + Node 24 + a frozen install. Extracted so the version
-# pins and cache wiring live in ONE place (DRY) — jobs just `uses: ./.github/actions/setup` after
-# checkout. harden-runner stays at the job level because it must run before checkout.
+# Shared toolchain for every CI job: pnpm + Node 24 + an install. Extracted so the version pins and cache
+# wiring live in ONE place (DRY) — jobs just `uses: ./.github/actions/setup` after checkout. harden-runner
+# stays at the job level because it must run before checkout.
 name: Setup pnpm + Node
-description: Install pnpm, set up Node 24 with a pnpm store cache, and run a frozen install.
+description: Install pnpm and Node 24, then install dependencies the way the calling job needs.
+
+inputs:
+  install:
+    description: >
+      ci (default): frozen install of the whole workspace, with the shared pnpm-store cache.
+      release-build: the same install without the cache, for the release jobs that build what ships or
+      write to the repository (a poisoned shared cache must not reach them).
+      changesets-cli: only the root's production dependencies (the Changesets CLI): no lifecycle scripts,
+      no workspace packages, no cache. For release jobs that must not run project dependency code.
+    required: false
+    default: ci
 
 runs:
   using: composite
@@ -14,8 +25,22 @@ runs:
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: 24
-        cache: pnpm
+        # Empty = no cache. Release jobs never restore a shared store (a poisoned cache would ship).
+        cache: ${{ inputs.install == 'ci' && 'pnpm' || '' }}
 
     - name: Install dependencies
       shell: bash
-      run: pnpm install --frozen-lockfile
+      env:
+        INSTALL: ${{ inputs.install }}
+      run: |
+        case "$INSTALL" in
+          ci | release-build)
+            pnpm install --frozen-lockfile ;;
+          changesets-cli)
+            # The private root's "dependencies" hold only @changesets/cli (packages/cli/src/release-pipeline.test.ts pins
+            # that), so this installs the CLI's lockfile-pinned closure and nothing else, running no scripts.
+            pnpm install --frozen-lockfile --ignore-scripts --prod --filter aegis ;;
+          *)
+            echo "::error::unknown install mode '$INSTALL'"
+            exit 1 ;;
+        esac

@@ -1,12 +1,23 @@
 name: Release
 
-# Changesets two-phase flow on every push to main:
-#   1. changesets present  → open/refresh a "Version Packages" PR (bumps versions, writes CHANGELOGs)
-#   2. that PR merges (changesets consumed) → `pnpm release` builds and publishes to npm
+# Changesets on every push to main, split into least-privilege jobs (changesets/action v2 sub-actions):
 #
-# Publishing is TOKENLESS via npm Trusted Publishing (OIDC): npm authenticates this workflow by its
-# identity (repo + workflow filename), so there is no long-lived NPM_TOKEN to leak or expire. Every
-# @aegiskit/* package must have a Trusted Publisher on npmjs.com → tomodahinata/aegis · release.yml.
+#   select-mode ──┬─ mode=version → version  bump versions + CHANGELOGs, update the Version PR
+#   (read-only)   ├─ mode=publish → pack     build, then `changeset pack` → tarballs (artifact) + SBOM
+#                 │                  └─ publish  check the tarballs, then `changeset publish --from-pack-dir`
+#                 └─ mode=none    → nothing to version or publish (also when every changeset is empty)
+#
+# `id-token: write` exists ONLY on `publish`. The jobs that can write (version, publish) install only the
+# Changesets CLI and its lockfile-pinned dependencies (frozen lockfile, --ignore-scripts, no cache, no workspace
+# package): no build tool and no install script runs where a write token or an OIDC token exists. Build tools
+# run in `pack`, which can write nothing; `publish` trusts nothing `pack` uploads until a step that runs only
+# bash, jq and tar has checked it against the plan select-mode computed. This narrows what a compromised
+# dependency can reach; it is not a sandbox — what `pack` builds is what ships, and CI on the pull request
+# remains the gate for that. packages/cli/src/release-pipeline.test.ts pins these properties.
+#
+# Publishing is TOKENLESS via npm Trusted Publishing (OIDC). Every @aegiskit/* package's Trusted Publisher
+# names tomodahinata/aegis · release.yml with no environment: keep this filename, and do not give `publish`
+# an `environment:` without updating every Trusted Publisher first.
 on:
   push:
     branches: [main]
@@ -16,61 +27,213 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-permissions:
-  contents: write # commit version bumps, push tags, open the release PR
-  pull-requests: write # the "Version Packages" PR
-  id-token: write # npm Trusted Publishing (OIDC) — the sole publish credential; also signs provenance
+# Nothing by default; each job asks for exactly what it uses.
+permissions: {}
 
 jobs:
-  release:
-    name: version or publish
+  select-mode:
+    name: select mode
     runs-on: ubuntu-latest
+    permissions:
+      contents: read # check out the repo
+    outputs:
+      mode: ${{ steps.select.outputs.mode }}
+      publish-plan-artifact-id: ${{ steps.select.outputs.publish-plan-artifact-id }}
     steps:
-      # audit (not block): the publish step must reach the npm registry; egress is logged for review.
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # changesets needs full history to compute the changelog
+          persist-credentials: false
 
-      # Shared pnpm + Node 24 + frozen install (see .github/actions/setup).
+      # Reading .changeset/ and asking npm which versions are missing needs the CLI and nothing else.
       - uses: ./.github/actions/setup
-
-      # OIDC trusted publishing needs npm >= 11.5.1 — which Node 24 already bundles (24.10 → 11.6, 24.18 →
-      # 11.16), so NO npm upgrade step is used. `npm install -g npm@latest` here is actively harmful: the
-      # in-place self-upgrade removes bundled deps (incl. `sigstore`), so the very next publish dies with
-      # "Cannot find module 'sigstore'" in provenance — and changeset's registry check misreads every
-      # package as unpublished. `changeset publish` uses this bundled npm to check the registry and publish.
-      - name: Create the Version Packages PR, or publish when it merges
-        id: changesets
-        uses: changesets/action@a45c4d594aa4e2c509dc14a9f2b3b67ba3780d0d # v1.9.0
         with:
-          version: pnpm version-packages
-          publish: pnpm release
-          commit: "chore(release): version packages"
-          title: "chore(release): version packages"
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # No git hooks in this step. After publishing, the action pushes one tag per package, all at once,
-          # and each push would run the pre-push gates (the full test suite) in this one checkout. They mirror
-          # the CI checks that main's ruleset already requires on the pull request.
-          LEFTHOOK: "0"
-          # No NPM_TOKEN: authentication is npm Trusted Publishing (OIDC) via `id-token: write` above —
-          # nothing to leak or expire. Provenance is generated automatically under trusted publishing
-          # (npm attaches the signed attestation with no --provenance / NPM_CONFIG_PROVENANCE needed).
+          install: changesets-cli
 
-      # Software Bill of Materials for the version just published — a CycloneDX SBOM of the full (pnpm)
-      # dependency tree, so an enterprise consumer can audit exactly what they pull in. Only on a real
-      # publish; uploaded as a retained, downloadable artifact alongside the npm provenance above.
+      # version: changesets with releases exist. publish: none, and some public package's version is missing
+      # from npm (the plan is uploaded as an artifact for `pack` and `publish`). none: nothing to do.
+      - name: Select version, publish or none
+        id: select
+        uses: changesets/action/select-mode@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+
+  version:
+    name: version packages
+    needs: select-mode
+    if: needs.select-mode.outputs.mode == 'version'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # commit to changeset-release/main through the GitHub API
+      pull-requests: write # update the open Version PR
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the changelog generator looks up the commit that added each changeset
+          persist-credentials: false # the action pushes through the API with its own github-token input
+
+      # `version-packages` is `changeset version` (the changelog generator ships in @changesets/cli; format is
+      # off) plus packages/mcp/scripts/sync-server-json.mjs (node:fs only): the CLI alone is enough, so no
+      # dependency install script runs where this job's write token exists.
+      - uses: ./.github/actions/setup
+        with:
+          install: changesets-cli
+
+      # Commits the bumps and CHANGELOGs to changeset-release/main through the GitHub API (a signed commit; no
+      # local push, so no git hooks run) and updates the open Version PR. Actions may not create pull requests
+      # in this repository: when no Version PR is open, this step pushes the branch and then fails at
+      # "create pull request". Open the PR by hand from changeset-release/main (see RELEASING.md).
+      - name: Version packages and update the Version PR
+        uses: changesets/action/version@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        with:
+          script: pnpm version-packages
+          commit-message: "chore(release): version packages"
+          pr-title: "chore(release): version packages"
+
+  pack:
+    name: build and pack
+    needs: select-mode
+    if: needs.select-mode.outputs.mode == 'publish'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # check out the repo
+    outputs:
+      pack-dir-artifact-id: ${{ steps.pack.outputs.pack-dir-artifact-id }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Full install without the shared pnpm-store cache: what this job builds is what ships.
+      - uses: ./.github/actions/setup
+        with:
+          install: release-build
+
+      - name: Build every package's dist
+        run: pnpm build
+
+      # `pnpm pack` for each package in select-mode's plan: workspace:* and catalog: become real versions,
+      # publishConfig.exports replaces exports. Tarballs + an enriched publish-plan.json go up as an artifact.
+      - name: Pack the packages to publish
+        id: pack
+        uses: changesets/action/pack@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        with:
+          publish-plan-artifact-id: ${{ needs.select-mode.outputs.publish-plan-artifact-id }}
+
+      # CycloneDX SBOM of the full (pnpm) dependency tree this release was built from, for consumers to
+      # audit. Generated after the pack artifact is uploaded, so the SBOM tool cannot touch the tarballs, and
+      # allowed to fail: a missing SBOM must not hold back a release (the run shows the failed step).
       - name: Generate CycloneDX SBOM
-        if: steps.changesets.outputs.published == 'true'
+        continue-on-error: true
         run: pnpm dlx @cyclonedx/cdxgen@11 --type pnpm --output sbom.cdx.json --no-recurse
       - name: Upload SBOM
-        if: steps.changesets.outputs.published == 'true'
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom
           path: sbom.cdx.json
           retention-days: 90
+
+  publish:
+    name: publish to npm
+    needs: [select-mode, pack]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create release tags and GitHub Releases through the API
+      id-token: write # npm Trusted Publishing (OIDC) and provenance: this job, and only this job
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
+      published-packages: ${{ steps.publish.outputs.published-packages }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Changesets CLI and its lockfile-pinned dependencies only: no workspace packages, no build, no
+      # lifecycle scripts, no cache. npm is the one Node 24 bundles (>= 11.5.1, needed for OIDC); never
+      # `npm install -g npm@latest` here — the in-place upgrade drops npm's bundled sigstore and breaks provenance.
+      - uses: ./.github/actions/setup
+        with:
+          install: changesets-cli
+
+      # select-mode's plan comes from a CLI-only job; the packed directory comes from `pack`, which ran the
+      # build. Both are downloaded by id (immutable artifacts of this run; a digest mismatch fails the step).
+      - name: Download select-mode's publish plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.select-mode.outputs.publish-plan-artifact-id }}
+          path: ${{ runner.temp }}/planned
+      - name: Download the packed tarballs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.pack.outputs.pack-dir-artifact-id }}
+          path: ${{ runner.temp }}/changeset-pack
+
+      # Nothing from `pack` reaches the CLI unchecked. Its publish-plan.json decides what pnpm runs (a path that
+      # is not a .tgz makes pnpm publish a directory, lifecycle scripts included), so: every entry, without its
+      # tarball, must equal select-mode's plan (names, versions, tags, access, order), and every tarball must be
+      # a plain file under packages/ whose manifest names that package and version. Only bash, jq and tar run.
+      - name: Check the packed tarballs against the plan
+        env:
+          PLANNED: ${{ runner.temp }}/planned/publish-plan.json
+          PACK_DIR: ${{ runner.temp }}/changeset-pack
+        run: |
+          set -euo pipefail
+          packed="$PACK_DIR/publish-plan.json"
+          for f in "$PLANNED" "$packed"; do
+            [ -f "$f" ] && [ ! -L "$f" ] || { echo "::error::missing or not a regular file: $f"; exit 1; }
+          done
+          [ ! -L "$PACK_DIR/packages" ] || { echo "::error::packages/ is a symbolic link"; exit 1; }
+          jq -e --slurpfile want "$PLANNED" '
+            .version == $want[0].version and
+            ([.plan[] | map(del(.tarball))] == $want[0].plan)
+          ' "$packed" > /dev/null || { echo "::error::the packed plan differs from select-mode's plan"; exit 1; }
+          jq -r '.plan[][] | select(.kind == "publish") | [.name, .version, (.tarball.path // "")] | @tsv' "$packed" |
+            while IFS=$'\t' read -r name version path; do
+              [[ "$path" =~ ^packages/[A-Za-z0-9._-]+\.tgz$ ]] || { echo "::error::unexpected tarball path: $path"; exit 1; }
+              file="$PACK_DIR/$path"
+              [ -f "$file" ] && [ ! -L "$file" ] || { echo "::error::not a regular file: $path"; exit 1; }
+              got="$(tar -xOzf "$file" package/package.json | jq -r '.name + "@" + .version')"
+              [ "$got" = "$name@$version" ] || { echo "::error::$path holds $got, planned $name@$version"; exit 1; }
+              echo "checked $name@$version"
+            done
+
+      # Publishes the checked directory: dependency-ordered chunks, each tarball handed to `pnpm publish`, which
+      # passes a .tgz straight to `npm publish` (OIDC + provenance); no install or lifecycle script runs (and
+      # ignore-scripts is set as a second layer). Versions already on npm are skipped, so "Re-run failed jobs"
+      # is safe; a re-run tags and releases only what it publishes itself (see RELEASING.md). Then one tag per
+      # published package through the API at this commit, and a GitHub Release from its CHANGELOG entry.
+      - name: Publish the checked tarballs
+        id: publish
+        uses: changesets/action/publish@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        env:
+          npm_config_ignore_scripts: "true"
+        with:
+          script: pnpm exec changeset publish --from-pack-dir ${{ runner.temp }}/changeset-pack
+
+      - name: Summarize the release
+        if: always()
+        env:
+          PUBLISHED: ${{ steps.publish.outputs.published }}
+          PACKAGES: ${{ steps.publish.outputs.published-packages }}
+        run: |
+          {
+            echo "### npm publish"
+            echo "published: ${PUBLISHED:-false}"
+            echo '```json'
+            echo "${PACKAGES:-[]}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

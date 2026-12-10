@@ -10,19 +10,28 @@ How code becomes a published `@aegiskit/*` package. The whole pipeline is automa
  feature branch ──PR──▶ main
                          │  Release workflow (on every push to main)
                          ▼
-         ┌───────────────────────────────────────────────┐
-         │  changesets present?                           │
-         │    yes → open/refresh the "Version Packages" PR │  ← phase 1: NO publish, just versions+CHANGELOGs
-         │    no  → run `pnpm release` → publish to npm     │  ← phase 2: runs AFTER the Version PR merges
-         └───────────────────────────────────────────────┘
-                         │
-                         ▼
-      npm packages published with provenance (OIDC) + CycloneDX SBOM artifact
+   select-mode (read-only; installs only the Changesets CLI)
+     ├─ changesets with releases   → version   bump versions + CHANGELOGs on changeset-release/main and
+     │                                          update the Version PR                  ← phase 1: NO publish
+     ├─ none left, and some public → pack      build, then `changeset pack` → tarballs (artifact) + SBOM
+     │  version is not on npm yet    └─ publish  `changeset publish --from-pack-dir` → npm, tags, Releases
+     │                                                                ← phase 2: after the Version PR merges
+     └─ nothing to do              → the run ends (also when every pending changeset is empty)
 ```
 
 The **"Version Packages" PR is your publish button.** It accumulates every pending changeset into version
 bumps and CHANGELOG entries. While it stays open, nothing is on npm. The moment you merge it, the next
 `main` build finds no changesets left and runs the publish.
+
+`id-token: write` — the npm publish credential — exists **only in the `publish` job**. The jobs that can write
+(`version`, `publish`) install only the Changesets CLI and its ~40 lockfile-pinned dependencies (frozen lockfile,
+`--ignore-scripts`, no workspace packages, no cache), so no build tool or install script runs where a write or
+OIDC token exists. Build tools run in `pack`, which can write nothing. `publish` trusts nothing `pack` uploaded
+until a step that runs only bash, jq and tar has checked it: every entry of the packed plan must equal the plan
+`select-mode` computed (names, versions, tags, order), and every tarball must be a plain `.tgz` whose manifest
+names that package and version. This narrows what a compromised dependency could reach; it is not a sandbox —
+what `pack` builds is what ships, so CI on the pull request stays the gate for that.
+`packages/cli/src/release-pipeline.test.ts` pins these properties.
 
 ## Day-to-day: shipping a change
 
@@ -34,23 +43,34 @@ bumps and CHANGELOG entries. While it stays open, nothing is on npm. The moment 
    ```
    Internal-only refactors need no changeset. **No changeset ⇒ nothing ships**, even after merge.
 3. **Merge the PR** into `main` once its required checks are green.
-4. The **Release** workflow opens or updates the **`chore(release): version packages`** PR. Review it —
-   the diff is the exact set of version bumps and changelog text that will go public.
+4. The **Release** workflow's `version` job commits the bumps to `changeset-release/main` (through the GitHub
+   API, as a signed commit) and updates the **`chore(release): version packages`** PR. Actions may not create
+   pull requests in this repository, so when no Version PR is open the job pushes the branch and then fails at
+   "create pull request": open the PR by hand (`changeset-release/main` → `main`); later pushes update it.
+   Review it — the diff is the exact set of version bumps and changelog text that will go public.
 5. **Merge the Version PR when you want to release.** That triggers the publish:
-   - `turbo run build` builds every package's `dist`,
-   - `changeset publish` publishes every non-private package whose version is not on npm yet — normally
-     exactly the ones the Version PR bumped (see [What is and isn't published](#what-is-and-isnt-published)),
-   - each artifact carries **npm provenance** (a signed attestation linking it to the commit + workflow run),
-   - a **CycloneDX SBOM** of the full dependency tree is uploaded as a 90-day workflow artifact.
+   - `select-mode` computes the publish plan: every non-private package whose version is not on npm yet —
+     normally exactly the ones the Version PR bumped (see [What is and isn't published](#what-is-and-isnt-published)),
+   - `pack` runs `pnpm build`, then `changeset pack` (`pnpm pack` per package: `workspace:*` and `catalog:`
+     become real versions, `publishConfig` applies) and uploads the tarballs; it also uploads a **CycloneDX
+     SBOM** of the full dependency tree as a 90-day workflow artifact (a failed SBOM step shows in the run but does
+     not hold back the release),
+   - `publish` checks those tarballs against `select-mode`'s plan, then publishes them in dependency order, each
+     with **npm provenance** (a signed attestation
+     linking it to the commit + workflow run), then creates one tag per package through the API (a lightweight
+     tag at the merge commit) and a GitHub Release from its CHANGELOG entry.
 
 That's it. Version numbers, tags, CHANGELOGs, npm dist-tags, and provenance are all handled for you.
 
 ## What is and isn't published
 
 Each package is versioned independently. `"private": true` packages never publish: `apps/*` (and
-`@aegiskit/demo`, also in `.changeset/config.json` `ignore`) and `@aegiskit/net-safety`.
+`@aegiskit/demo`, also in `.changeset/config.json` `ignore`) and `@aegiskit/net-safety`. Two Changesets CLI 3
+defaults are pinned in `.changeset/config.json`: `privatePackages: { version: true, tag: false }` keeps private
+packages versioned but never tagged (3.x stopped versioning them by default), and `format: false` keeps 3.x from
+formatting the changed files with the Biome it finds, which fails here (changesets/format#56).
 
-`changeset publish` publishes **every non-private package whose current version is not on npm yet** —
+The publish plan holds **every non-private package whose current version is not on npm yet** —
 whether or not a changeset bumped it. A brand-new package therefore does **not** wait for its first
 changeset: at `0.0.0` or any other version, it is attempted on the very next publish run, and under Trusted
 Publishing that attempt fails because OIDC cannot create a package (see
@@ -71,7 +91,9 @@ token to leak, rotate, or expire. Provenance is generated automatically.
 
 What makes it work:
 
-- **`id-token: write`** on the Release workflow (the sole publish credential).
+- **`id-token: write`** on the Release workflow's `publish` job, and nowhere else (the sole publish credential).
+  Keep the workflow filename `release.yml`, and do not give `publish` an `environment:` without first updating
+  every Trusted Publisher.
 - **npm CLI ≥ 11.5.1** — Node 24 already bundles it, so the workflow deliberately does **not** upgrade npm:
   an in-place `npm install -g npm@latest` removes npm's bundled `sigstore` and breaks provenance.
 - **A Trusted Publisher on each `@aegiskit/*` package** (npmjs.com → the package → *Settings → Trusted
@@ -86,7 +108,11 @@ A Trusted Publisher [expires](https://docs.npmjs.com/trusted-publishers) unless 
 its creation, and npm does not check its fields when you save it. Either way the publish fails with `ENEEDAUTH`
 (2026-12-09: on all 11 packages, whose publishers dated from July and had never been used). To recover, delete
 the entry and add it again (or `npm trust list` / `revoke` / `github … --allow-publish`, npm ≥ 11.15, with 2FA), then
-re-run the failed Release job. Nothing needs a new version.
+re-run the failed `publish` job (*Re-run failed jobs*: the packed tarballs are kept for 30 days, and versions
+already on npm are skipped). Nothing needs a new version. A re-run tags and releases only what it publishes itself:
+if an earlier attempt published a package but failed while tagging it or creating its GitHub Release, compare
+`git ls-remote --tags origin '@aegiskit/*'` and `gh release list` with the published versions, and create what is
+missing with `gh release create "@aegiskit/<pkg>@<ver>" --target <merge sha> --notes-file <its CHANGELOG section>`.
 
 ### Adding a new public package
 
@@ -119,9 +145,10 @@ not manage these tags (its tags look like `@aegiskit/cli@0.4.0`), so moving them
      && node "$tmp/node_modules/@aegiskit/cli/dist/main.js" --version   # must print $ver; any error (e.g. ETARGET): stop, do not tag
    rm -rf "$tmp"
    ```
-   `npm view` alone is not enough: `changeset publish` publishes packages independently, so the CLI can be
-   on npm while a dependency it pins exactly (dast, policy-diff, scanner) failed. npm can also take several minutes to
-   serve a new version (about 6 on 2026-12-09): after an ETARGET, wait and try again.
+   `npm view` alone is not enough: npm can take several minutes to serve a new version to installs (about 6 on
+   2026-12-09; after an ETARGET, wait and try again), and only a real install proves that the CLI and the exact
+   versions it pins (dast, policy-diff, scanner) resolve together. Changesets 3 publishes in dependency order and
+   stops before the CLI if one of them fails.
 3. Tag that exact commit with an immutable version tag, then move the major tag to it (moving `v1` is a
    tag force-push — the one deliberate exception, done by the owner):
    ```bash
@@ -180,10 +207,11 @@ The automated flow above is the only supported path. If CI is down and a securit
 
 ```bash
 pnpm verify                     # build + typecheck + test + lint must pass
-pnpm version-packages           # apply pending changesets + sync packages/mcp/server.json (as CI does)
+pnpm version-packages           # apply pending changesets + sync packages/mcp/server.json (exits 1 with none)
 pnpm vitest run packages/mcp/src/server-json.test.ts --project unit   # server.json matches the bump
 pnpm release                    # turbo build + changeset publish (with your own npm login; no CI token)
 ```
 
 Then push the version commit + tags through a PR. Prefer waiting for CI whenever possible — the automated
-path is what produces provenance and the SBOM.
+path is what produces provenance and the SBOM. `pnpm release` publishes from the package directories with
+`changeset publish`, not from packed tarballs, and runs with your own npm login.

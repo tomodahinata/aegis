@@ -29,9 +29,11 @@
     "version-packages": "changeset version && node packages/mcp/scripts/sync-server-json.mjs",
     "release": "turbo run build && changeset publish"
   },
+  "dependencies": {
+    "@changesets/cli": "^3.1.0"
+  },
   "devDependencies": {
     "@biomejs/biome": "2.5.3",
-    "@changesets/cli": "^2.31.1",
     "@commitlint/cli": "^21.3.0",
     "@commitlint/config-conventional": "^21.3.0",
     "@vitest/coverage-v8": "catalog:",
