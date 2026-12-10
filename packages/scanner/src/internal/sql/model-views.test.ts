@@ -36,6 +36,19 @@ describe('RlsModel.ownerRightsViews', () => {
     );
   });
 
+  it('names what each kind can take in its review text: a materialized view has neither RLS nor security_invoker', () => {
+    const detail = (sql: string) =>
+      model(sql).uninterpreted.find((u) => u.kind === 'view')?.detail ?? '';
+    expect(detail(V)).toBe(
+      `view "v" runs with its owner's privileges (no security_invoker) and bypasses the RLS of the tables it reads or, if it is updatable, writes`,
+    );
+    const mv = detail(`${T} create materialized view public.m as select * from public.t;`);
+    expect(mv).toBe(
+      `materialized view "m" is filled with its owner's privileges, so the RLS of the tables it reads does not apply, and it cannot have RLS or security_invoker itself`,
+    );
+    expect(mv).not.toContain('(no security_invoker)');
+  });
+
   it('follows security_invoker turned on, off and reset, through ALTER VIEW or ALTER TABLE', () => {
     expect(owners(V, 'alter view public.v set (security_invoker = on);')).toEqual({});
     expect(owners(INVOKER, 'alter table public.v reset (security_invoker);')).toEqual({
