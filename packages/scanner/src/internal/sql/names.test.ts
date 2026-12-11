@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { foldIdent, parseQualified, parseRoleList, QNAME, qualifiedKey } from './names';
+import { foldIdent, parseQualified, parseRoleList, QNAME, qualifiedKey, quoteIdent } from './names';
 
 describe('identifier folding (B3)', () => {
   it('folds unquoted identifiers to lower case and keeps quoted ones exact', () => {
@@ -39,5 +39,22 @@ describe('parseRoleList', () => {
   it('rejects anything that is not a plain role list (fail closed)', () => {
     expect(parseRoleList('anon using (true)')).toBeUndefined();
     expect(parseRoleList('')).toBeUndefined();
+  });
+});
+
+describe('quoteIdent', () => {
+  it('quotes only a name that would not read back as itself', () => {
+    expect(quoteIdent('feed')).toBe('feed');
+    expect(quoteIdent('order_items_2$')).toBe('order_items_2$');
+    expect(quoteIdent('Feed')).toBe('"Feed"');
+    expect(quoteIdent('my view')).toBe('"my view"');
+    expect(quoteIdent('a"b')).toBe('"a""b"');
+    expect(quoteIdent('2fa')).toBe('"2fa"');
+  });
+
+  it('round-trips through folding', () => {
+    for (const name of ['feed', 'Feed', 'my view', 'a"b', 'evaluación', '_x']) {
+      expect(foldIdent(quoteIdent(name))).toBe(name);
+    }
   });
 });

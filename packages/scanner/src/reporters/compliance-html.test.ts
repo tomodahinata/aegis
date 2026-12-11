@@ -68,8 +68,10 @@ describe('toComplianceHtml', () => {
     expect(html).toContain('scope="row"');
   });
 
-  it('surfaces the F1 suggested policy inside the gap detail', () => {
+  it('surfaces the F1 suggested fix inside the gap detail, labelled a fix (not every one is a policy)', () => {
     expect(html).toContain('docs_select_owner');
+    expect(html).toContain('Suggested fix (advisory — review before applying):');
+    expect(html).not.toContain('Suggested policy');
   });
 
   it('renders the remediation section only when a summary is supplied', () => {

@@ -11,7 +11,7 @@ export type ApiCaller = 'anon' | 'authenticated';
 /** `uncertain`: code the replay does not follow may have revoked it, or a script may have given it back. */
 export type LostUsage = 'revoked' | 'uncertain';
 
-const CALLERS: readonly ApiCaller[] = ['anon', 'authenticated'];
+export const API_CALLERS: readonly ApiCaller[] = ['anon', 'authenticated'];
 
 export class PublicSchemaUsage {
   /** The API roles (PUBLIC included) that do not certainly hold it themselves. */
@@ -54,7 +54,7 @@ export class PublicSchemaUsage {
   lostByCallers(): ReadonlyMap<ApiCaller, LostUsage> | undefined {
     const out = new Map<ApiCaller, LostUsage>();
     const everyone = this.lost.get('public');
-    for (const caller of everyone === undefined ? [] : CALLERS) {
+    for (const caller of everyone === undefined ? [] : API_CALLERS) {
       const own = this.lost.get(caller);
       if (own !== undefined) {
         out.set(caller, own === 'revoked' && everyone === 'revoked' ? 'revoked' : 'uncertain');

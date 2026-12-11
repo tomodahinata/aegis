@@ -30,6 +30,8 @@ const MIGRATION = [
   'create table private.secrets (id int);',
   'grant select on private.secrets to anon;',
   'create policy d_upd on public.docs for update to authenticated using (true);',
+  'create view public."Feed" as select * from public.docs;',
+  'create materialized view public.stats as select count(*) from public.docs;',
 ].join('\n');
 
 describe('SQL finding evidence (feeds the frozen baseline identity)', () => {
@@ -53,6 +55,9 @@ describe('SQL finding evidence (feeds the frozen baseline identity)', () => {
       'rls/anon-table-grant@20: grant to anon',
       'rls/anon-table-grant@22: grant to anon on private.secrets',
       'rls/permissive-write-policy@23: docs update permissive',
+      // A view by its folded name in public now (a rename re-keys it: it is a new endpoint).
+      'rls/security-definer-view@24: view Feed',
+      'rls/materialized-view-in-api@25: materialized view stats',
     ]);
   });
 });

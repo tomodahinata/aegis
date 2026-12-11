@@ -9,9 +9,25 @@ describe('parseGrant (B9/B10/B21)', () => {
       privileges: ['select', 'insert'],
       targets: [
         { kind: 'table', schema: 'public', name: 'a' },
-        { kind: 'table', schema: 'public', name: 'B' },
+        { kind: 'table', schema: 'public', name: 'B', unqualified: true },
       ],
       grantees: ['anon'],
+    });
+  });
+
+  it('marks a bare name, which the search_path resolves, apart from one written with its schema', () => {
+    const targets = (sql: string) => {
+      const parsed = parseGrant(sql);
+      return parsed.kind === 'table' ? parsed.targets : undefined;
+    };
+    expect(targets('grant select on v, public.w, "my schema".x, " a.b " to anon')).toEqual([
+      { kind: 'table', schema: 'public', name: 'v', unqualified: true },
+      { kind: 'table', schema: 'public', name: 'w' },
+      { kind: 'table', schema: 'my schema', name: 'x' },
+      { kind: 'table', schema: 'public', name: ' a.b ', unqualified: true },
+    ]);
+    expect(parseRevoke('revoke all on v from anon')).toMatchObject({
+      targets: [{ kind: 'table', name: 'v', unqualified: true }],
     });
   });
 
@@ -67,7 +83,7 @@ describe('parseGrant (B9/B10/B21)', () => {
     expect(parseGrant('grant select on sequence to anon')).toEqual({
       kind: 'table',
       privileges: ['select'],
-      targets: [{ kind: 'table', schema: 'public', name: 'sequence' }],
+      targets: [{ kind: 'table', schema: 'public', name: 'sequence', unqualified: true }],
       grantees: ['anon'],
     });
     expect(parseGrant('grant select on schema to anon')).toMatchObject({

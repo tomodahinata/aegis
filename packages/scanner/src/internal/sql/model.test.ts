@@ -341,6 +341,25 @@ describe('buildRlsModel — REVOKE final-state semantics (fail-secure)', () => {
     expect(m.grants).toEqual([expect.objectContaining({ table: '*', roles: ['anon'] })]);
   });
 
+  it('a REVOKE on a bare table name narrows its grants whatever search_path came before (views alone doubt it)', () => {
+    for (const before of [
+      'set search_path to private;',
+      "SELECT pg_catalog.set_config('search_path', '', false);",
+      'set search_path to public;',
+    ]) {
+      const m = model(`
+        create table public.stats (id uuid);
+        grant select, update on public.stats to anon;
+        ${before}
+        revoke update on stats from anon;
+      `);
+      expect(m.grants, before).toEqual([
+        expect.objectContaining({ table: 'stats', privileges: ['select'] }),
+      ]);
+      expect(m.grants[0]?.uncertain, before).toBeUndefined();
+    }
+  });
+
   it('REVOKE on functions/sequences is out of scope and records nothing', () => {
     const m = model(`
       create table public.stats (id uuid);
@@ -741,11 +760,37 @@ describe('buildRlsModel — cost grows linearly with the history', () => {
       { path: '/r/supabase/migrations/0001_m.sql', text: 'alter view public.x rename to y;' },
       { path: '/r/supabase/migrations/manual/x.sql', text: 'create view public.x as select 1;' },
     ]).ownerRightsViews;
-    expect(Object.fromEntries(renamed ?? [])).toEqual({
-      x: { kind: 'view', formerNames: [], mayBeDropped: true, outOfChain: true },
-      y: { kind: 'view', formerNames: ['x'], mayBeDropped: true, outOfChain: true },
+    expect(Object.fromEntries(renamed ?? [])).toMatchObject({
+      x: { kind: 'view', formerNames: [], mayBeDropped: true, outOfChain: true, unsure: true },
+      y: { kind: 'view', formerNames: ['x'], mayBeDropped: true, outOfChain: true, unsure: true },
     });
   }, 60_000);
+
+  it('owner-rights views with a schema-wide grant re-run in every migration, 8x of both, cost under 20x the time', () => {
+    // The common Supabase pattern: every migration repeats `grant … on all tables in schema public`.
+    const files = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        path: `/r/supabase/migrations/${String(i).padStart(6, '0')}_m.sql`,
+        text: `create view public.v${i} as select ${i} as id;
+          grant all on all tables in schema public to anon, authenticated, service_role;`,
+      }));
+    const time = (n: number): number => {
+      const input = files(n);
+      const started = cpuMs();
+      buildRlsModel(input);
+      return cpuMs() - started;
+    };
+    time(500); // warm-up
+    let fastestSmall = Number.POSITIVE_INFINITY;
+    let fastestLarge = Number.POSITIVE_INFINITY;
+    for (let run = 0; run < 3; run += 1) {
+      fastestSmall = Math.min(fastestSmall, time(500));
+      fastestLarge = Math.min(fastestLarge, time(4000));
+    }
+    expect(fastestLarge / fastestSmall).toBeLessThan(20);
+    // Still exact: the grant after each view reaches it.
+    expect(buildRlsModel(files(2)).ownerRightsViews?.get('v0')?.access.anon.read).toBe('granted');
+  }, 120_000);
 });
 
 // One long statement that repeats the start of a pattern with no `;`, inside a routine body, a DO block
@@ -820,6 +865,20 @@ describe('buildRlsModel — a statement that repeats a pattern head costs linear
         ),
     ],
     ['a whitespace run before CASCADE', (n) => `drop table public.t${' '.repeat(n)}cascade;`],
+    [
+      'a routine word before a search_path setting',
+      (n) => `select set_config('search_path', 'public', false), ${literal('function x ', n)};`,
+    ],
+    ['a SET search_path head in a DO block', (n) => doBlock(filled('set search_path to x ', n))],
+    [
+      'an ALTER SCHEMA head in a DO block',
+      (n) => doBlock(`execute ${literal('alter schema x ', n)};`),
+    ],
+    [
+      'a CREATE OR REPLACE VIEW head in a DO block',
+      (n) => doBlock(`execute ${literal('create or replace view x ', n)};`),
+    ],
+    ['a DROP VIEW head in a DO block', (n) => doBlock(`execute ${literal('drop view x, ', n)};`)],
     [
       'a whitespace run in a DROP FUNCTION list',
       (n) => `drop function public.f()${' '.repeat(n)}x;`,

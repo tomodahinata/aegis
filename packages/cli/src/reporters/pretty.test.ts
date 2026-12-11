@@ -155,13 +155,15 @@ describe('renderReport — advisory suggested policy (RLS explainability)', () =
     ],
   };
 
-  it('renders the advisory suggested policy after the fix, labelled advisory (rich mode)', () => {
+  it('renders the advisory suggested fix after the fix line, labelled advisory (rich mode)', () => {
     const out = renderReport(explained, { color: false, plain: false });
-    expect(out).toContain('→ Suggested policy (advisory — review before applying):');
+    // A fix, not a "policy": the view rules suggest an ALTER VIEW or a REVOKE.
+    expect(out).toContain('→ Suggested fix (advisory — review before applying):');
+    expect(out).not.toContain('Suggested policy');
     expect(out).toContain('using (auth.uid() = user_id);');
     // Ordered after the Fix line and before the Docs line.
-    expect(out.indexOf('→ Fix:')).toBeLessThan(out.indexOf('→ Suggested policy'));
-    expect(out.indexOf('→ Suggested policy')).toBeLessThan(out.indexOf('Docs:'));
+    expect(out.indexOf('→ Fix:')).toBeLessThan(out.indexOf('→ Suggested fix'));
+    expect(out.indexOf('→ Suggested fix')).toBeLessThan(out.indexOf('Docs:'));
   });
 
   it('renders the suggested policy as a labelled block for screen readers (plain mode)', () => {
@@ -171,8 +173,8 @@ describe('renderReport — advisory suggested policy (RLS explainability)', () =
     expect(out).not.toContain('▲');
   });
 
-  it('omits the suggested-policy block for a finding without an explanation (backward compatible)', () => {
-    expect(renderReport(result, { color: false, plain: false })).not.toContain('Suggested policy');
+  it('omits the suggested-fix block for a finding without an explanation (backward compatible)', () => {
+    expect(renderReport(result, { color: false, plain: false })).not.toContain('Suggested fix');
   });
 });
 
