@@ -1,5 +1,13 @@
 # @aegiskit/dast
 
+## 0.0.7
+
+### Patch Changes
+
+- Updated dependencies [b95e54c]
+- Updated dependencies [6a24baa]
+  - @aegiskit/scanner@0.7.0
+
 ## 0.0.6
 
 ### Patch Changes
