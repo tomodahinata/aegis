@@ -6,5 +6,7 @@
   "access": "public",
   "baseBranch": "main",
   "updateInternalDependencies": "patch",
-  "ignore": ["@aegiskit/demo"]
+  "ignore": ["@aegiskit/demo"],
+  "privatePackages": { "version": true, "tag": false },
+  "format": false
 }
