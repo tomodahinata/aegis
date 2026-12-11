@@ -19,7 +19,7 @@ Every finding is one of three **methods**, ordered by strength of evidence:
 - **Heuristic (advisory)** — a low-noise pattern or name match that surfaces a spot to review. It is a
   prompt, not proof; these are reported at medium or low confidence and **do not fail CI by default**.
 
-Built-in rules: **34** total — 9 taint, 11 semantic, 14 heuristic. Dynamic confirmation (below) can upgrade a static finding to "confirmed".
+Built-in rules: **36** total — 9 taint, 13 semantic, 14 heuristic. Dynamic confirmation (below) can upgrade a static finding to "confirmed".
 
 ## Rules
 
@@ -52,9 +52,11 @@ Built-in rules: **34** total — 9 taint, 11 semantic, 14 heuristic. Dynamic con
 | <a name="rule-ssrf-tainted-fetch"></a>`ssrf/tainted-fetch` | Server-side request to an untrusted URL (SSRF) | HIGH | Taint (dataflow) | A10:2021 Server-Side Request Forgery |
 | <a name="rule-rls-anon-table-grant"></a>`rls/anon-table-grant` | Table granted to anon/public | MEDIUM | Semantic | A01:2021 Broken Access Control |
 | <a name="rule-rls-anon-writable"></a>`rls/anon-writable` | Anonymous role can modify or delete existing rows | HIGH | Semantic | A01:2021 Broken Access Control |
+| <a name="rule-rls-materialized-view-in-api"></a>`rls/materialized-view-in-api` | Materialized view the API roles can read (it cannot have RLS) | MEDIUM | Semantic | A01:2021 Broken Access Control |
 | <a name="rule-rls-permissive-write-policy"></a>`rls/permissive-write-policy` | Write policy with an unconditional predicate | MEDIUM | Semantic | A01:2021 Broken Access Control |
 | <a name="rule-rls-policy-not-owner-scoped"></a>`rls/policy-not-owner-scoped` | RLS policy authenticates the caller but does not scope rows to them | HIGH | Semantic | A01:2021 Broken Access Control |
 | <a name="rule-rls-security-definer-search-path"></a>`rls/security-definer-search-path` | SECURITY DEFINER function without a pinned search_path | HIGH | Semantic | A01:2021 Broken Access Control |
+| <a name="rule-rls-security-definer-view"></a>`rls/security-definer-view` | View runs with its owner's rights (no security_invoker) and the API roles can reach it | HIGH | Semantic | A01:2021 Broken Access Control |
 | <a name="rule-rls-table-without-rls"></a>`rls/table-without-rls` | Public table without Row Level Security | HIGH | Semantic | A01:2021 Broken Access Control |
 | <a name="rule-rls-unanalyzed-access-sql"></a>`rls/unanalyzed-access-sql` | Access-relevant SQL the RLS rules could not analyze (review by hand) | MEDIUM | Heuristic (advisory) | A01:2021 Broken Access Control |
 | <a name="rule-rls-write-policy-without-check"></a>`rls/write-policy-without-check` | Write policy without WITH CHECK | HIGH | Semantic | A01:2021 Broken Access Control |
@@ -63,7 +65,46 @@ Built-in rules: **34** total — 9 taint, 11 semantic, 14 heuristic. Dynamic con
 A semantic SQL finding is reported at low confidence (listed, but failing CI only with `--strict`) when it
 rests on SQL that may never run as written: it is located in a script outside the migration chain, or — for
 `rls/security-definer-search-path` — later code Aegis cannot evaluate (a DO block, a routine body) may pin
-the function's search_path or drop it. The message names that script or code.
+the function's search_path or drop it; that rule's message names the script or code. The view rules go low
+for the reasons listed below; their message names the kind of cause, not the statement.
+
+`rls/security-definer-view` and `rls/materialized-view-in-api` match Supabase's database linter checks 0010
+`security_definer_view` and 0016 `materialized_view_in_api`, read from the migrations, for views in
+`public` only: the lints check every schema the Data API exposes, and a view in another one is not reported
+by `aegis scan`. A finding's confidence is set as follows; the messages do not repeat these lists.
+
+- **High:** these migrations certainly grant SELECT (or ALL) on the view to `anon`, `authenticated` or
+  `PUBLIC`, and nothing below lowers it.
+- **Medium, by default:** the migrations neither grant nor revoke the view. It is open only where the default
+  privileges in effect when it was created gave new tables and views in `public` to `anon` and
+  `authenticated` (as Supabase has long set them up), which the migrations do not show.
+- **Medium, a grant Aegis cannot confirm:** one in a script outside the migration chain; in SQL Aegis does not
+  follow (a DO block it cannot evaluate, a routine, SQL handed to a routine — SQL handed to `cron.schedule`
+  counts as running at any time after it is scheduled); to a role the caller is a member of; on a bare
+  (unqualified) name after a statement earlier in the same migration file points `search_path` away from
+  `public` (a `SET search_path` or `SET SCHEMA`, a `set_config('search_path', …)`, a call of a routine
+  that sets it), or while a temporary relation of the name exists; one SQL Aegis does not follow may have
+  revoked since; one from before a `CREATE OR REPLACE` that may have made the view anew (after a `DROP`
+  Aegis cannot rule out, a `DROP … CASCADE`, or SQL it does not follow that names the view in a `DROP`, a
+  rename or a move); one on a view moved into `public`; or USAGE on `public` Aegis cannot confirm.
+- **REVOKEs Aegis cannot confirm** never clear a finding. One in a DO block it cannot evaluate, in a routine
+  the migrations call, in SQL handed to a routine (or to `cron.schedule`) after the grant, or on a bare name
+  after such a `search_path` change, lowers a grant made before it to medium. One in a script outside the
+  migration chain is ignored: that SQL is replayed add-only. A REVOKE made before SQL Aegis does not follow may
+  have dropped and made the view anew does not count.
+- **Low:** a `DROP … CASCADE` may have dropped the view; SQL Aegis does not follow may have dropped it (with
+  `CASCADE` too), renamed, moved or made it anew (a plain `CREATE`), or made it run as the caller (an
+  `ALTER` that sets `security_invoker`) or as its owner (an `ALTER` that removes it, a `CREATE OR
+  REPLACE` without it) — read by the name that SQL gives, or for every view in `public` when it builds the
+  name when it runs; a `ROLLBACK` may have undone what the replay applied; or it was created under a bare
+  name after a `search_path` change, so it may be in another schema.
+
+A `REVOKE` from both roles clears a finding, from `PUBLIC` as well when these migrations granted the view to
+`PUBLIC`, and from each role the callers are a member of that holds a grant on it (the remediation names
+them); for a view, `REVOKE ALL`, since one with SELECT revoked but INSERT, UPDATE or DELETE open is still
+reported (lint 0010 checks SELECT only). `security_invoker` makes reads and automatic updates through a view
+run as the caller, but not every write: PostgreSQL still checks a `DO INSTEAD` rule's actions against the
+view's owner, and a `SECURITY DEFINER` `INSTEAD OF` trigger function runs as its definer.
 
 ### Other finding IDs
 
@@ -109,13 +150,22 @@ no model for (unless its kind is on an explicit list treated as harmless), is fl
 `aegis scan` reports part of the high-severity records through `rls/unanalyzed-access-sql`. Only the diff
 reviews:
 
-- definer views, public buckets and default privileges;
+- public buckets, default privileges, and a view's loosened check option or move into `public` (the
+  views in `public` that run with their owner's rights are reported by `rls/security-definer-view` and
+  `rls/materialized-view-in-api`; such a view in another schema the Data API exposes is not reported by
+  `aegis scan`, and one only SQL Aegis cannot evaluate creates is at most surfaced by
+  `rls/unanalyzed-access-sql`);
 - grants to `anon` or `PUBLIC` on a single table outside `public` (except in the `auth` schema or on a
   table these migrations leave without RLS, which `rls/anon-table-grant` reports), and `USAGE` on another
   schema;
 - calls of a routine whose body may change access, and statements the model has no handler for
   (`CREATE RULE`, `ALTER TABLE … INHERIT`);
 - routine renames or moves it cannot pin to one definition, and notice-level records.
+
+`aegis scan` does not report a view with `security_invoker` that still writes with its owner's or definer's
+rights through a `DO INSTEAD` rule or a `SECURITY DEFINER` `INSTEAD OF` trigger. It also reads a
+`search_path` change as ending with its file in `supabase/schemas/` too, where the Supabase CLI's
+declarative apply runs the files in one session without resetting it.
 
 For each item below, use the noted complement:
 

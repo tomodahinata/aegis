@@ -13,3 +13,9 @@ catalog:
   typescript: ^6.0.3
   vitest: ^4.1.12
   zod: ^4.6.7
+
+# Do not resolve a version until it has been on the registry for 3 days (4320 minutes). A compromised release
+# then has time to be found and pulled before it can land here, and it is the same wait Dependabot applies when
+# it updates this lockfile: a hand-written lockfile holding a younger version fails every Dependabot npm job
+# (seen 2026-12-09 with brace-expansion 5.1.4). An urgent fix younger than that goes in minimumReleaseAgeExclude.
+minimumReleaseAge: 4320

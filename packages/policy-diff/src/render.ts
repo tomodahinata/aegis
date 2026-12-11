@@ -223,6 +223,13 @@ function hardCut(
   return kept === '' ? tail(0).slice(0, Math.max(0, limit)) : `${kept}\n\n${tail(shown)}`;
 }
 
+/** The high-severity deltas of one verdict. */
+const highOf = (deltas: readonly AccessDelta[], kind: DeltaKind): number =>
+  deltas.filter((d) => d.kind === kind && d.severity === 'high').length;
+
+const withHigh = (text: string, high: number): string =>
+  high > 0 ? `${text} (${high} high)` : text;
+
 /** A full commit id (SHA-1 or SHA-256) as git abbreviates it; any other ref as it is. */
 const shortRef = (ref: string): string =>
   /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(ref) ? ref.slice(0, 7) : ref;
@@ -262,14 +269,21 @@ export function renderDeltaMarkdown(
     return empty.length <= hardLimit ? empty : hardCut(head, [], hardLimit, options.overflowHint);
   }
 
+  // Each verdict carries its own high count, so "(1 high)" never sits beside widenings that are all
+  // notice when the high row is a review. The two counts add up to `summary.high`.
   const headline: string[] = [];
   if (summary.widening > 0) {
     headline.push(
-      `**${summary.widening} access-widening change${summary.widening === 1 ? '' : 's'}**${summary.high > 0 ? ` (${summary.high} high)` : ''}`,
+      withHigh(
+        `**${summary.widening} access-widening change${summary.widening === 1 ? '' : 's'}**`,
+        highOf(deltas, 'widening'),
+      ),
     );
   }
   if (summary.requiresReview > 0) {
-    headline.push(`**${summary.requiresReview} requiring review**`);
+    headline.push(
+      withHigh(`**${summary.requiresReview} requiring review**`, highOf(deltas, 'requires-review')),
+    );
   }
   if (summary.narrowing > 0) {
     headline.push(`${summary.narrowing} narrowing`);

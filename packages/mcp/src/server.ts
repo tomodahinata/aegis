@@ -5,7 +5,7 @@
  * testable logic); this file only declares the tools, their schemas, and how results render to text.
  *
  * Honest scope (CLAUDE.md): the tools report and explain; they never claim to "protect" anything, and a
- * suggested policy is advisory (the agent/human applies it, so Aegis never silently rewrites your SQL).
+ * suggested fix is advisory (the agent/human applies it, so Aegis never silently rewrites your SQL).
  */
 
 import { homedir } from 'node:os';
@@ -220,7 +220,8 @@ export function createAegisMcpServer(options: AegisMcpServerOptions = {}): McpSe
       title: 'Explain a finding and suggest a fix',
       description:
         'Return the full explanation for one finding (by fingerprint from scan_project): why it is a gap ' +
-        'and, for RLS owner-scoping gaps, a concrete corrected CREATE POLICY you can adapt and apply.',
+        'and, when Aegis can derive one, a corrected statement you can adapt and apply (an owner-scoped ' +
+        'CREATE POLICY, an ALTER VIEW … SET (security_invoker = true), or a REVOKE).',
       inputSchema: {
         fingerprint: z.string().describe('The finding fingerprint from scan_project.'),
         path: z
