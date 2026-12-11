@@ -188,6 +188,140 @@ describe('a grant on listed columns is not the table grant', () => {
     );
   });
 
+  it('a schema-wide GRANT ALL says what it opens besides TRUNCATE, and what was held before', () => {
+    const [d, ...others] = added(
+      `${T} ${OPEN} ${IDS}`,
+      'grant all on all tables in schema public to anon;',
+    );
+    expect(others).toEqual([]);
+    expect([d?.kind, d?.severity, d?.table]).toEqual(['widening', 'high', '*']);
+    expect(d?.summary).toBe(
+      'anon can now TRIGGER/TRUNCATE ALL tables in schema public — TRUNCATE ignores RLS and deletes every row (GRANT added); anon can now SELECT every row of public.t (GRANT added; policy "q" returns all rows) — before, only on listed columns',
+    );
+  });
+
+  it('a per-table GRANT ALL says both too', () => {
+    const [d, ...others] = added(`${T} ${OPEN} ${IDS}`, 'grant all on public.t to anon;');
+    expect(others).toEqual([]);
+    expect([d?.kind, d?.severity]).toEqual(['widening', 'high']);
+    expect(d?.summary).toBe(
+      'anon can now TRIGGER/TRUNCATE public.t — TRUNCATE ignores RLS and deletes every row (GRANT added); anon can now SELECT every row of public.t (GRANT added; policy "q" returns all rows) — before, SELECT only on listed columns',
+    );
+  });
+
+  it('a GRANT ALL over rows the role could already read names only what is new', () => {
+    const [d, ...others] = added(
+      `${T} ${OPEN} grant select on public.t to anon;`,
+      'grant all on all tables in schema public to anon;',
+    );
+    expect(others).toEqual([]);
+    expect([d?.kind, d?.severity]).toEqual(['widening', 'high']);
+    expect(d?.summary).toBe(
+      'anon can now TRIGGER/TRUNCATE ALL tables in schema public — TRUNCATE ignores RLS and deletes every row (GRANT added)',
+    );
+  });
+
+  it('a schema-wide GRANT ALL does not credit itself with a table created after it ran', () => {
+    const LATER =
+      'create table public.z (id int); alter table public.z enable row level security; create policy z_all on public.z for select to anon using (true);';
+    const deltas = added(
+      `${T} ${OPEN} grant select on public.t to anon;`,
+      `grant all on all tables in schema public to anon; ${LATER}`,
+    );
+    const schemaWide = deltas.find((d) => d.table === '*');
+    expect([schemaWide?.kind, schemaWide?.severity]).toEqual(['widening', 'high']);
+    expect(schemaWide?.summary).toBe(
+      'anon can now TRIGGER/TRUNCATE ALL tables in schema public — TRUNCATE ignores RLS and deletes every row (GRANT added)',
+    );
+    // Created before the GRANT ran, the same table is one the GRANT opened.
+    const before = added(
+      `${T} ${OPEN} grant select on public.t to anon;`,
+      `${LATER} grant all on all tables in schema public to anon;`,
+    ).find((d) => d.table === '*');
+    expect(before?.summary).toContain(
+      '; anon can now SELECT every row of public.z (GRANT added; policy "z_all" returns all rows)',
+    );
+  });
+
+  it('a TRIGGER grant names the rows the same GRANT opens', () => {
+    const [d, ...others] = added(`${T} ${OPEN}`, 'grant trigger, select on public.t to anon;');
+    expect(others).toEqual([]);
+    expect([d?.kind, d?.severity]).toEqual(['widening', 'high']);
+    expect(d?.summary).toBe(
+      'anon can now TRIGGER public.t — a TRIGGER runs the role’s code on every other user’s writes (GRANT added); anon can now SELECT every row of public.t (GRANT added; policy "q" returns all rows)',
+    );
+  });
+
+  it('a schema-wide SELECT over listed columns says what was held before', () => {
+    const [d, ...others] = added(`${T} ${OPEN} ${IDS}`, ALL_TABLES);
+    expect(others).toEqual([]);
+    expect([d?.kind, d?.severity]).toEqual(['widening', 'high']);
+    expect(d?.summary).toBe(
+      'anon can now SELECT every row of public.t (GRANT added; policy "q" returns all rows) — before, only on listed columns',
+    );
+  });
+
+  it('a schema-wide GRANT ALL over a table without RLS names both risks', () => {
+    const [d, ...others] = added(
+      'create table public.open_t (id int);',
+      'grant all on all tables in schema public to anon;',
+    );
+    expect(others).toEqual([]);
+    expect([d?.kind, d?.severity]).toEqual(['widening', 'high']);
+    expect(d?.summary).toBe(
+      'anon can now TRIGGER/TRUNCATE ALL tables in schema public — TRUNCATE ignores RLS and deletes every row (GRANT added); anon can now DELETE/INSERT/SELECT/UPDATE every row of public.open_t — the table has NO RLS, so this is direct data exposure (GRANT added)',
+    );
+  });
+
+  it('a schema-wide grant names which privileges were held on listed columns when only some were', () => {
+    const [d, ...others] = added(
+      'create table public.n (id int, secret text); grant select (id) on public.n to anon;',
+      'grant select, insert on all tables in schema public to anon;',
+    );
+    expect(others).toEqual([]);
+    expect([d?.kind, d?.severity]).toEqual(['widening', 'high']);
+    expect(d?.summary).toBe(
+      'anon can now INSERT/SELECT every row of public.n — the table has NO RLS, so this is direct data exposure (GRANT added) — before, SELECT only on listed columns',
+    );
+  });
+
+  it('a GRANT ALL does not name a foreign table the role already held in full as newly open', () => {
+    const CRM = 'create foreign table public.crm (id int, email text) server crm_server;';
+    const HELD = 'grant select, insert, update, delete on public.crm to anon;';
+    const ALL = 'grant all on all tables in schema public to anon;';
+    const withTable = added(`${T} ${OPEN} ${CRM} ${HELD}`, ALL).find((d) => d.table === '*');
+    expect(withTable?.summary).toBe(
+      'anon can now TRIGGER/TRUNCATE ALL tables in schema public — TRUNCATE ignores RLS and deletes every row (GRANT added); anon can now SELECT every row of public.t (GRANT added; policy "q" returns all rows)',
+    );
+    const alone = added(`${CRM} ${HELD}`, ALL).find((d) => d.table === '*');
+    expect(alone?.summary).toBe(
+      'anon can now TRIGGER/TRUNCATE ALL tables in schema public — TRUNCATE ignores RLS and deletes every row (GRANT added)',
+    );
+  });
+
+  it('a per-table GRANT ALL to PUBLIC names the rows it opens to each API role', () => {
+    const [d, ...others] = added(`${T} ${OPEN}`, 'grant all on public.t to public;');
+    expect(others).toEqual([]);
+    expect([d?.kind, d?.severity]).toEqual(['widening', 'high']);
+    expect(d?.summary).toBe(
+      'public can now TRIGGER/TRUNCATE public.t — TRUNCATE ignores RLS and deletes every row (GRANT added); anon can now SELECT every row of public.t (GRANT added; policy "q" returns all rows)',
+    );
+  });
+
+  it('a schema-wide grant names a table it newly opens, not one the role could already read', () => {
+    const open = (table: string) =>
+      `create table public.${table} (id int); ${RLS_ON(table)} create policy ${table}_all on public.${table} for select to anon using (true);`;
+    const [d, ...others] = added(
+      `${open('a')} ${open('b')} grant select on public.a to anon;`,
+      ALL_TABLES,
+    );
+    expect(others).toEqual([]);
+    expect([d?.kind, d?.severity]).toEqual(['widening', 'high']);
+    expect(d?.summary).toBe(
+      'anon can now SELECT every row of public.b (GRANT added; policy "b_all" returns all rows)',
+    );
+  });
+
   it('extending it to more columns names the new ones only', () => {
     const [d, ...others] = added(
       `${T} ${OPEN} ${IDS}`,

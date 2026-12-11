@@ -735,6 +735,19 @@ function diffGrants(base: RlsModel, head: RlsModel, scope: GrantScope, push: Pus
       role,
     ).has(p);
 
+  // What the role held on a table in the base: a table the base did not have held nothing there.
+  const heldBefore = (table: string, role: string, p: TablePrivilege): BaseHolding => {
+    const baseName = baseNameOf(table) ?? table;
+    if (head.tables.has(table) && !base.tables.has(baseName)) {
+      return 'none';
+    }
+    const was = before.of(baseName, role, p);
+    if (was.whole || privilegesIn(base.schemaGrantCoverage, baseName, role).has(p)) {
+      return 'whole';
+    }
+    return was.columns.length > 0 ? 'columns' : 'none';
+  };
+
   const gainOf = (table: string, role: string, p: TablePrivilege): GrantGain | undefined => {
     const baseName = baseNameOf(table) ?? table;
     // The base coverage lists views by name too: a table the base did not have holds none of their grants.
@@ -807,6 +820,7 @@ function diffGrants(base: RlsModel, head: RlsModel, scope: GrantScope, push: Pus
           role,
           added.filter((g) => exposes(table, g)),
           heldInBase,
+          heldBefore,
         );
         const extended = added.filter((g) => g.extended);
         const what = `${reason ?? `${privilegeLabels(added)} granted to ${role} on ${tableLabel(table)}`}${
@@ -1014,72 +1028,142 @@ function reviewUnfollowedReach(
   );
 }
 
-/** Severity (and the plain-language reason when it is high) of newly granted privileges. */
+/** What a role held on a relation in the base, for one privilege. */
+type BaseHolding = 'whole' | 'columns' | 'none';
+
+/** A row exposure a grant opens, and whether the role could reach those rows before it. */
+interface RowExposure {
+  readonly reason: string;
+  /**
+   * The role did not already hold the privilege on that whole relation in the base and, for a schema-wide grant
+   * on a table, the grant reached it when it ran.
+   */
+  readonly isNew: boolean;
+}
+
+/**
+ * Severity (and the plain-language reason when it is high) of newly granted privileges. TRUNCATE or TRIGGER is
+ * high on its own, but a GRANT that also opens rows says so as well: a reader who drops TRUNCATE from it
+ * still opens those rows (a schema-wide GRANT ALL over a table granted on listed columns opens the others).
+ */
 function grantExposure(
   scope: GrantScope,
   table: string,
   role: string,
   added: readonly Pick<GrantGain, 'privilege' | 'columns' | 'again'>[],
   heldInBase: (view: ScopedView, role: string, p: TablePrivilege) => boolean,
+  heldBefore: (table: string, role: string, p: TablePrivilege) => BaseHolding,
 ): { severity: DeltaSeverity; reason?: string } {
   const apiRoles =
     role === 'public' ? COMPOSITION_ROLES : COMPOSITION_ROLES.includes(role) ? [role] : [];
   if (apiRoles.length === 0) {
     return { severity: 'notice' };
   }
-  const where = table === '*' ? 'ALL tables in schema public' : `public.${table}`;
+  const rows = rowExposure(scope, table, role, apiRoles, added, heldInBase, heldBefore);
   const bypass = added.map((g) => g.privilege).filter((p) => RLS_BYPASSING_PRIVILEGES.has(p));
   if (bypass.length > 0) {
-    return {
-      severity: 'high',
-      reason: `${role} can now ${bypass.map((p) => p.toUpperCase()).join('/')} ${where} — ${bypass.includes('truncate') ? 'TRUNCATE ignores RLS and deletes every row' : 'a TRIGGER runs the role’s code on every other user’s writes'} (GRANT added)`,
-    };
+    const where = table === '*' ? 'ALL tables in schema public' : `public.${table}`;
+    const reason = `${role} can now ${bypass.map((p) => p.toUpperCase()).join('/')} ${where} — ${bypass.includes('truncate') ? 'TRUNCATE ignores RLS and deletes every row' : 'a TRIGGER runs the role’s code on every other user’s writes'} (GRANT added)`;
+    return { severity: 'high', reason: rows?.isNew ? `${reason}; ${rows.reason}` : reason };
   }
-  const targets =
-    table === '*'
-      ? [...scope.head.tables.values()]
-      : [scope.head.tables.get(table)].filter((t) => t !== undefined);
+  return rows ? { severity: 'high', reason: rows.reason } : { severity: 'notice' };
+}
+
+/**
+ * The first row exposure the DML in a grant opens: a table without RLS, a foreign table, a policy that returns
+ * every row, or a view that runs with its owner's rights. It names a relation whose rows are new to the role —
+ * one the role did not hold the privilege on in full, and, for a schema-wide grant, one the grant reached when it
+ * ran — before one it could already reach; only when no such relation matches does it name the first match
+ * (grantExposure keeps the severity high either way). Over listed columns, a schema-wide grant says so — the caller
+ * does for a grant that names its table.
+ */
+function rowExposure(
+  scope: GrantScope,
+  table: string,
+  role: string,
+  apiRoles: readonly string[],
+  added: readonly Pick<GrantGain, 'privilege' | 'columns' | 'again'>[],
+  heldInBase: (view: ScopedView, role: string, p: TablePrivilege) => boolean,
+  heldBefore: (table: string, role: string, p: TablePrivilege) => BaseHolding,
+): RowExposure | undefined {
+  const schemaWide = table === '*';
+  const targets = schemaWide
+    ? [...scope.head.tables.values()]
+    : [scope.head.tables.get(table)].filter((t) => t !== undefined);
   const dml = added.filter((g) => DML_COMMAND[g.privilege] !== undefined);
+  if (dml.length === 0) {
+    return undefined;
+  }
   const everyRow = (of: typeof dml): string =>
     `${privilegeLabels(of)}${of.some((g) => g.columns) ? ' in' : ''} every row of`;
+  // A schema-wide GRANT opens rows only on the tables that existed when it ran (keyed by the grantee).
+  const reachedBy = (name: string, p: TablePrivilege): boolean =>
+    !schemaWide || privilegesIn(scope.head.schemaGrantReach, name, role).has(p);
+  const isNew = (name: string, of: typeof dml, holdings: readonly BaseHolding[]): boolean =>
+    of.some((g, i) => holdings[i] !== 'whole' && reachedBy(name, g.privilege));
+  const wasListed = (of: typeof dml, holdings: readonly BaseHolding[]): string => {
+    const listed = of.filter((_, i) => holdings[i] === 'columns');
+    if (!schemaWide || listed.length === 0) {
+      return '';
+    }
+    return ` — before, ${listed.length < of.length ? `${privilegeLabels(listed)} ` : ''}only on listed columns`;
+  };
+  let first: RowExposure | undefined;
+  const consider = (candidate: RowExposure): RowExposure | undefined => {
+    first ??= candidate;
+    return candidate.isNew ? candidate : undefined;
+  };
   for (const t of targets) {
-    if (provablyNoRls(t) && dml.length > 0) {
-      return {
-        severity: 'high',
-        reason: `${role} can now ${everyRow(dml)} public.${t.name} — the table has NO RLS, so this is direct data exposure (GRANT added)`,
-      };
+    if (provablyNoRls(t)) {
+      const holdings = dml.map((g) => heldBefore(t.name, role, g.privilege));
+      const found = consider({
+        reason: `${role} can now ${everyRow(dml)} public.${t.name} — the table has NO RLS, so this is direct data exposure (GRANT added)${wasListed(dml, holdings)}`,
+        isNew: isNew(t.name, dml, holdings),
+      });
+      if (found) {
+        return found;
+      }
     }
   }
-  const foreign =
-    table === '*'
-      ? [...scope.foreign][0]
-      : targets.length === 0 && scope.foreign.has(table)
-        ? table
-        : undefined;
-  if (foreign !== undefined && dml.length > 0) {
-    return {
-      severity: 'high',
-      reason: `${role} can now ${everyRow(dml)} ${foreign.startsWith('foreign schema ') ? `the tables imported from ${foreign}` : `public.${foreign}`} — a foreign table cannot have RLS, so this is direct data exposure (GRANT added)`,
-    };
+  const foreign = schemaWide
+    ? [...scope.foreign]
+    : targets.length === 0 && scope.foreign.has(table)
+      ? [table]
+      : [];
+  for (const f of foreign) {
+    const imported = f.startsWith('foreign schema ');
+    const found = consider({
+      reason: `${role} can now ${everyRow(dml)} ${imported ? `the tables imported from ${f}` : `public.${f}`} — a foreign table cannot have RLS, so this is direct data exposure (GRANT added)`,
+      // The tables an imported foreign schema brings cannot be looked up: they count as new.
+      isNew: imported || dml.some((g) => heldBefore(f, role, g.privilege) !== 'whole'),
+    });
+    if (found) {
+      return found;
+    }
   }
-  // Every provably RLS-off target has returned above. A procedurally enabled one ('covered' by a
-  // DO-loop, or 'unknown' under a function-body enable) is checked like a static one: a policy that
-  // returns every row exposes every row whether or not the run-time enable fired.
+  // A procedurally enabled table ('covered' by a DO-loop, or 'unknown' under a function-body enable) is
+  // checked like a static one: a policy that returns every row exposes every row whether or not the run-time
+  // enable fired.
   for (const gain of dml) {
     const command = DML_COMMAND[gain.privilege] as ConcreteCommand;
     for (const t of targets) {
       for (const r of apiRoles) {
         const open = openPolicyFor(scope, t.name, r, command);
         if (open) {
-          return {
-            severity: 'high',
-            reason: `${r} can now ${everyRow([gain])} public.${t.name} (GRANT added; policy "${open.name}" returns all rows)`,
-          };
+          const holdings = [heldBefore(t.name, r, gain.privilege)];
+          const found = consider({
+            reason: `${r} can now ${everyRow([gain])} public.${t.name} (GRANT added; policy "${open.name}" returns all rows)${wasListed([gain], holdings)}`,
+            isNew: isNew(t.name, [gain], holdings),
+          });
+          if (found) {
+            return found;
+          }
         }
       }
     }
   }
-  return viewExposure(scope, table, role, added, heldInBase) ?? { severity: 'notice' };
+  const view = viewExposure(scope, table, role, added, heldInBase);
+  return (view && consider({ reason: view.reason, isNew: true })) ?? first;
 }
 
 /**
@@ -1169,7 +1253,14 @@ function diffSchemaUsage(base: RlsModel, head: RlsModel, scope: GrantScope, push
     const certain = before === 'revoked' && after === undefined;
     const exposed =
       // Held nothing: without USAGE no grant let the role in, so every one takes effect again.
-      grantExposure(scope, '*', role, DML_PRIVILEGES, () => false).severity === 'high' ||
+      grantExposure(
+        scope,
+        '*',
+        role,
+        DML_PRIVILEGES,
+        () => false,
+        () => 'none',
+      ).severity === 'high' ||
       head.grants.some(
         (g) =>
           g.roles.some((r) => r === role || r === 'public') &&
