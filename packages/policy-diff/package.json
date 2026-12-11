@@ -26,7 +26,7 @@
     "@aegiskit/scanner": "workspace:*"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "0.6.1",
+    "@electric-sql/pglite": "0.6.3",
     "@types/node": "catalog:",
     "fast-check": "catalog:",
     "tsup": "catalog:",
