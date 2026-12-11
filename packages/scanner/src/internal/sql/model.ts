@@ -2976,6 +2976,16 @@ class TransactionMarks {
   }
 }
 
+/**
+ * The review text for a view that reads its tables with its owner's rights. A materialized view takes neither
+ * RLS nor security_invoker, so its text must not point at an option it cannot have.
+ */
+function ownerRightsDetail(kind: 'view' | 'materialized view', name: string): string {
+  return kind === 'view'
+    ? `view "${name}" runs with its owner's privileges (no security_invoker) and bypasses the RLS of the tables it reads or, if it is updatable, writes`
+    : `materialized view "${name}" is filled with its owner's privileges, so the RLS of the tables it reads does not apply, and it cannot have RLS or security_invoker itself`;
+}
+
 export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
   const tables = new Map<string, MutableTable>();
   // Policies and functions are keyed by identity and mutated in MIGRATION ORDER, so the model reflects
@@ -3704,7 +3714,7 @@ export function buildRlsModel(sources: readonly SqlSource[]): RlsModel {
           if (!invoker) {
             record('view', schema === 'public' ? 'high' : 'notice', {
               table: displayName(schema, name),
-              detail: `${kind} "${displayName(schema, name)}" runs with its owner's privileges (no security_invoker) and bypasses the RLS of the tables it reads${kind === 'view' ? ' or, if it is updatable, writes' : ''}`,
+              detail: ownerRightsDetail(kind, displayName(schema, name)),
             });
           }
         }
