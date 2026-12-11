@@ -13,7 +13,7 @@
  */
 
 import { findTopLevel, splitTopLevel } from './mask';
-import { foldIdent, IDENT, parseQualified, parseRoleList } from './names';
+import { foldIdent, IDENT, isQualified, parseQualified, parseRoleList } from './names';
 
 /** Table privileges PostgreSQL grants (PG17 adds MAINTAIN, which carries no row access). */
 export type TablePrivilege =
@@ -44,9 +44,18 @@ const COLUMN_PRIVILEGES: readonly TablePrivilege[] = ['select', 'insert', 'updat
 /** Privilege → the (folded) columns it is granted or revoked on. */
 export type ColumnPrivileges = ReadonlyMap<TablePrivilege, ReadonlySet<string>>;
 
-/** A table target: a folded `{schema, name}`, or a whole schema (`ALL TABLES IN SCHEMA s`). */
+/**
+ * A table target: a folded `{schema, name}`, or a whole schema (`ALL TABLES IN SCHEMA s`). A bare name is
+ * read as `public`'s and marked `unqualified`: PostgreSQL resolves it through the search_path, and a
+ * temporary relation of the name comes first.
+ */
 export type GrantTarget =
-  | { readonly kind: 'table'; readonly schema: string; readonly name: string }
+  | {
+      readonly kind: 'table';
+      readonly schema: string;
+      readonly name: string;
+      readonly unqualified?: true;
+    }
   | { readonly kind: 'all-tables'; readonly schema: string };
 
 export type ParsedGrant =
@@ -163,7 +172,12 @@ export function parseTargets(objects: string): GrantTarget[] | undefined {
       return undefined;
     }
     const { schema, name } = parseQualified(m[1]);
-    targets.push({ kind: 'table', schema, name });
+    targets.push({
+      kind: 'table',
+      schema,
+      name,
+      ...(isQualified(m[1]) ? {} : { unqualified: true }),
+    });
   }
   return targets.length > 0 ? targets : undefined;
 }

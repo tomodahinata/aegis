@@ -186,9 +186,10 @@ the migration is safe.
 ## Use it from your coding agent (MCP)
 
 [`@aegiskit/mcp`](./packages/mcp) gives Claude Code, Cursor, Codex, or any MCP client three read-only
-tools: `scan_project`, `explain_finding` (why a finding is a gap, with a suggested owner-scoped policy for
-RLS gaps), and `explain_policy_diff` (the same access delta as the PR comment, between a git ref and the
-working tree). The server tells the agent to call `explain_policy_diff` after it writes a migration.
+tools: `scan_project`, `explain_finding` (why a finding is a gap, with a suggested fix where Aegis can derive
+one: an owner-scoped policy for RLS gaps, or `security_invoker` / `revoke` for a view that runs with its
+owner's rights), and `explain_policy_diff` (the same access delta as the PR comment, between a git ref and
+the working tree). The server tells the agent to call `explain_policy_diff` after it writes a migration.
 
 ```bash
 # Claude Code — run in your project directory
@@ -309,7 +310,7 @@ limits:
 ## Accuracy
 
 - **Scanner benchmark:** precision and recall on a labeled fixture corpus in this repository (currently
-  1.0 / 1.0 over 41 expected rule hits, with zero findings allowed on the known-good fixtures). It is a
+  1.0 / 1.0 over 43 expected rule hits, with zero findings allowed on the known-good fixtures). It is a
   regression gate for the corpus, not a guarantee for your code. See
   [`packages/scanner/bench`](./packages/scanner/bench).
 - **Field study (2026-07-01, scanner as of that date):** the flagship rule `rls/policy-not-owner-scoped`
@@ -369,11 +370,11 @@ secure defaults) and *detects and warns* on the *vertical* risks it cannot fix f
 business logic). It complements secure design; it does not replace it.
 
 - **`aegis scan`** — Supabase SQL rules (`rls/table-without-rls`, `rls/policy-not-owner-scoped`,
-  `rls/anon-writable`, `rls/security-definer-search-path`, …), Next.js rules (secrets and the service-role
-  key in client code, CSP and security headers, CSRF origin checks, rate limits on AI routes), and
-  intraprocedural taint tracking for injection (SQL, SSRF, path traversal, command, open redirect, DOM XSS,
-  code), with source→sink traces in the terminal and in SARIF. It reasons within a function, not across
-  your call graph. Every rule, its method, and what it does not detect: [`docs/coverage.md`](./docs/coverage.md).
+  `rls/anon-writable`, `rls/security-definer-search-path`, `rls/security-definer-view`, …), Next.js rules
+  (secrets and the service-role key in client code, CSP and security headers, CSRF origin checks, rate limits
+  on AI routes), and intraprocedural taint tracking for injection (SQL, SSRF, path traversal, command, open
+  redirect, DOM XSS, code), with source→sink traces in the terminal and in SARIF. It reasons within a
+  function, not across your call graph. Every rule, its method, and what it does not detect: [`docs/coverage.md`](./docs/coverage.md).
 - **`aegis fix`** — previews safe auto-fixes and a step-by-step plan for the rest; `--write` applies the
   auto-fixes; `--format json` hands the plan to a coding agent.
 - **`aegis probe`** — safe, bounded, non-destructive runtime checks against an app you own (localhost by

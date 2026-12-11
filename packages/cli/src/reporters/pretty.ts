@@ -167,9 +167,10 @@ function renderHttpEvidence(finding: Finding, c: Palette, plain: boolean): strin
 }
 
 /**
- * Render a finding's advisory corrected statement (e.g. an owner-scoped CREATE POLICY). Labelled, never
- * color-only (WCAG); plain mode is a labelled block for screen readers. Answers the "…and here's the fix"
- * half of the #1 community ask alongside the "why" already carried in the message.
+ * Render a finding's advisory corrected statement (an owner-scoped CREATE POLICY, an ALTER VIEW … SET
+ * (security_invoker = true), a REVOKE) under a "Suggested fix" label, never color-only (WCAG); plain mode is a
+ * labelled block for screen readers. Answers the "…and here's the fix" half of the #1 community ask alongside
+ * the "why" already carried in the message.
  */
 function renderSuggestedFix(finding: Finding, c: Palette, plain: boolean): string[] {
   const suggested = finding.explanation?.suggestedFix;
@@ -181,7 +182,7 @@ function renderSuggestedFix(finding: Finding, c: Palette, plain: boolean): strin
     return ['Suggested fix (advisory — review before applying):', ...body];
   }
   return [
-    `  ${c.cyan('→ Suggested policy (advisory — review before applying):')}`,
+    `  ${c.cyan('→ Suggested fix (advisory — review before applying):')}`,
     ...body.map((line) => `      ${c.dim(line)}`),
   ];
 }

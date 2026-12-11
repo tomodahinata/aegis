@@ -75,7 +75,7 @@ function findingHtml(finding: Finding): string {
   ];
   if (finding.explanation?.suggestedFix) {
     parts.push(
-      `<p class="fix"><strong>Suggested policy (advisory — review before applying):</strong></p>`,
+      `<p class="fix"><strong>Suggested fix (advisory — review before applying):</strong></p>`,
       `<pre><code>${esc(finding.explanation.suggestedFix)}</code></pre>`,
     );
   }

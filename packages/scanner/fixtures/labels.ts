@@ -91,4 +91,8 @@ export const SQL_LABELS: readonly FixtureLabel[] = [
   { dir: 'vuln-select-into', expect: ['rls/table-without-rls'] },
   // A foreign table in public: PostgreSQL has no RLS for one.
   { dir: 'vuln-foreign-table', expect: ['rls/unanalyzed-access-sql'] },
+  // A view without security_invoker granted to anon: the owner-scoped policy on its table never applies.
+  { dir: 'vuln-definer-view', expect: ['rls/security-definer-view'] },
+  // A materialized view of per-customer totals granted to anon: it can have no RLS at all.
+  { dir: 'vuln-materialized-view', expect: ['rls/materialized-view-in-api'] },
 ];

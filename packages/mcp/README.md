@@ -7,8 +7,10 @@ tools:
 - **`scan_project`** `{ path?, limit? }` — run the Aegis static scanner over a Next.js/Supabase project
   and return a prioritized summary of findings (RLS/authz, secrets, CSP, injection…), each with a stable
   fingerprint. `limit` defaults to 20 (max 200).
-- **`explain_finding`** `{ fingerprint, path? }` — why that finding is a gap and, for Supabase RLS
-  owner-scoping gaps, a concrete `CREATE POLICY` to adapt and apply.
+- **`explain_finding`** `{ fingerprint, path? }` — why that finding is a gap and, when Aegis can derive
+  one, a corrected statement to adapt and apply: an owner-scoped `CREATE POLICY` for Supabase RLS
+  owner-scoping gaps, or the `alter view … set (security_invoker = true)` / `revoke` for a view that runs
+  with its owner's rights.
 - **`explain_policy_diff`** `{ base, path?, trustedFunctions? }` — the RLS access delta between a git ref
   and the working tree (who can newly read or write what), the same rendering the GitHub Action posts,
   capped at 20,000 characters. Anything the engine cannot interpret is reported as requires review;
@@ -26,7 +28,7 @@ branch (a migration that is committed is then on both sides).
 An agent can scan, apply a fix, and re-check the access delta without leaving the editor. Evidence for
 secret-bearing findings is redacted before it reaches the model. Requires Node.js 22 or later.
 
-> **Honest scope.** Aegis reports and explains; it does not "protect" your app, and a suggested policy is
+> **Honest scope.** Aegis reports and explains; it does not "protect" your app, and a suggested fix is
 > advisory — your agent or you apply it, so Aegis never rewrites your SQL. No finding means none was found
 > within what Aegis models; it is not a guarantee of safety. It complements secure design, code review,
 > and testing; it does not replace them.

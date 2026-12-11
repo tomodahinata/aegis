@@ -223,6 +223,29 @@ export function runsUnknownSql(body: string): boolean {
   });
 }
 
+// The SQL text of an EXECUTE starts with a literal, or a format() / concat() of one, that starts with a word:
+// its verb is in sight. One that starts with a placeholder or nothing (`'%s'`, `''`) shows no verb.
+const LITERAL_SQL_TEXT =
+  /^\s*(?:(?:pg_catalog\.)?(?:format|concat)\s*\(\s*)?(?:e?'|\$\w*\$)\s*[a-z]/i;
+const RETURN_QUERY_BEFORE = /\breturn\s+query\s+$/i;
+
+/**
+ * Does `body` (comments stripped) EXECUTE SQL text whose first word cannot be read at all — a variable, a
+ * parameter — so that it may run any statement, a GRANT among them? Narrower than `runsUnknownSql`: text
+ * that starts with a literal shows its verb (a GRANT there is read as one), and a RETURN QUERY EXECUTE can
+ * only run a query.
+ */
+export function runsUnseenStatement(body: string): boolean {
+  const masked = maskNonCode(body);
+  return [...masked.matchAll(EXECUTE)].some((m) => {
+    if (RETURN_QUERY_BEFORE.test(masked.slice(Math.max(0, m.index - 32), m.index))) {
+      return false;
+    }
+    const at = m.index + m[0].length;
+    return !LITERAL_SQL_TEXT.test(body.slice(at, at + 64));
+  });
+}
+
 // What a GRANT may name before ON; PostgreSQL knows no other privilege.
 const PRIVILEGE =
   /^(?:select|insert|update|delete|truncate|references|trigger|maintain|usage|execute|create|connect|temp(?:orary)?|set|alter\s+system|all(?:\s+privileges)?)(?:\s*\([^)]*\))?$/i;

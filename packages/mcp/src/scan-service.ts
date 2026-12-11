@@ -71,7 +71,7 @@ export interface ScanSummary {
   readonly truncated: boolean;
 }
 
-/** Full detail for one finding, including the F1 explanation (why + advisory suggested policy). */
+/** Full detail for one finding, including the F1 explanation (why + advisory suggested fix). */
 export interface FindingDetail extends FindingRow {
   readonly remediation: string;
   readonly docsUrl: string;
