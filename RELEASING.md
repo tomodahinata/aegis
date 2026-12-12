@@ -15,8 +15,11 @@ How code becomes a published `@aegiskit/*` package. The whole pipeline is automa
      │                                          update the Version PR                  ← phase 1: NO publish
      ├─ none left, and some public → pack      build, then `changeset pack` → tarballs (artifact) + SBOM
      │  version is not on npm yet    └─ publish  `changeset publish --from-pack-dir` → npm, tags, Releases
-     │                                                                ← phase 2: after the Version PR merges
+     │                                    │                           ← phase 2: after the Version PR merges
+     │                                    └─ latest-release  the newest vX.Y.Z Action release → latest again
      └─ nothing to do              → the run ends (also when every pending changeset is empty)
+
+ after every successful Release run → MCP Registry workflow (a separate file): lists @aegiskit/mcp's version
 ```
 
 The **"Version Packages" PR is your publish button.** It accumulates every pending changeset into version
@@ -24,9 +27,9 @@ bumps and CHANGELOG entries. While it stays open, nothing is on npm. The moment 
 `main` build finds no changesets left and runs the publish.
 
 `id-token: write` — the npm publish credential — exists **only in the `publish` job**. The jobs that can write
-(`version`, `publish`) install only the Changesets CLI and its ~40 lockfile-pinned dependencies (frozen lockfile,
-`--ignore-scripts`, no workspace packages, no cache), so no build tool or install script runs where a write or
-OIDC token exists. Build tools run in `pack`, which can write nothing. `publish` trusts nothing `pack` uploaded
+(`version`, `publish`, `latest-release`) install at most the Changesets CLI and its ~40 lockfile-pinned
+dependencies (frozen lockfile, `--ignore-scripts`, no workspace packages, no cache), so no build tool, install
+script or downloaded program runs where a write or OIDC token exists. Build tools run in `pack`, which can write nothing. `publish` trusts nothing `pack` uploaded
 until a step that runs only bash, jq, tar and coreutils has checked it: every entry of the packed plan must equal
 the plan `select-mode` computed (names, versions, tags, order); every tarball must hold only regular files and
 directories under `package/` (no dot segments, no duplicates, no tar warning), and its `package.json` must name
@@ -96,7 +99,9 @@ What makes it work:
 
 - **`id-token: write`** on the Release workflow's `publish` job, and nowhere else (the sole publish credential).
   Keep the workflow filename `release.yml`, and do not give `publish` an `environment:` without first updating
-  every Trusted Publisher.
+  every Trusted Publisher. npm checks the workflow file, not the job: it accepts a token minted in any job of
+  `release.yml`, or in a reusable workflow `release.yml` calls. So anything else that needs an OIDC token, such
+  as the [MCP Registry listing](#listing-the-mcp-server-in-the-mcp-registry), lives in its own workflow file.
 - **npm CLI ≥ 11.5.1** — Node 24 already bundles it, so the workflow deliberately does **not** upgrade npm:
   an in-place `npm install -g npm@latest` removes npm's bundled `sigstore` and breaks provenance.
 - **A Trusted Publisher on each `@aegiskit/*` package** (npmjs.com → the package → *Settings → Trusted
@@ -166,10 +171,16 @@ not manage these tags (its tags look like `@aegiskit/cli@0.4.0`), so moving them
 4. Create a GitHub Release in the web UI (the Marketplace listing is only offered there). Under *Choose a tag*,
    pick the `v1.x.y` you pushed in step 3 — never `v1`, and never *Create new tag*, which makes a new tag on the
    chosen target (by default the head of `main`) and passes the ruleset because you are an admin. Tick **Publish
-   this Action to the GitHub Marketplace** and choose its categories, then *Save draft*, check that the tag reads
-   exactly `v1.x.y`, and publish. Publishing fixes the release's tag to its commit for good
+   this Action to the GitHub Marketplace** and choose its categories, keep **Set as the latest release** ticked,
+   then *Save draft*, check that the tag reads exactly `v1.x.y`, and publish. Publishing fixes the release's tag to its commit for good
    ([immutable releases](#immutable-releases)): a release made from `v1` would freeze `v1` for every `@v1`
    consumer, and a wrong `v1.x.y` cannot be fixed — cut `v1.x.(y+1)` instead.
+
+The Marketplace listing shows the repository's **latest** release and offers its tag as "Use latest version".
+Every npm publish creates `@aegiskit/*` releases that GitHub marks latest (changesets/action has no option
+against it), so the Release workflow's `latest-release` job marks the newest `vX.Y.Z` release latest again after
+each publish. If the listing ever shows a package tag, run the same fix by hand:
+`gh release edit v1.x.y --latest -R tomodahinata/aegis`.
 
 **Never move `v1` before step 2 succeeds.** Every workflow pinned to `@v1` picks up the move immediately;
 if the CLI version it names does not install from npm yet, all of them fail. To roll back, move `v1` to
@@ -196,7 +207,8 @@ Release immutability is on for this repository since 2026-12-12 (*Settings → G
 - The tag name of a deleted immutable release can never be used again, and turning the setting off does not unlock
   the releases published while it was on.
 - The publish job needs nothing else: it creates each `@aegiskit/*` release as published (not as a draft), without
-  assets, never edits one, and a re-run releases only what that run published itself.
+  assets, never edits one, and a re-run releases only what that run published itself. The `latest-release` job
+  only sets the latest flag, which stays editable.
 - `v1` has no GitHub Release, on purpose: a tag without a release stays movable, so the ruleset above remains its
   only guard. Never create a release from `v1`.
 - `gh release verify "<tag>" -R tomodahinata/aegis` checks that a release is immutable and carries a valid release
@@ -206,16 +218,47 @@ Release immutability is on for this repository since 2026-12-12 (*Settings → G
 ## Listing the MCP server in the MCP Registry
 
 `packages/mcp/server.json` is the registry manifest; `packages/mcp/package.json` carries the matching
-`mcpName`. The registry checks `mcpName` in the package **as published on npm**, so the order is fixed:
+`mcpName`. The registry checks `mcpName` in the package **as published on npm**, and refuses a version it already
+lists, so listing comes after the npm release and only once per version.
 
-1. Release `@aegiskit/mcp` through the Version PR. Confirm that `npm view @aegiskit/mcp@<ver> mcpName`
-   prints `io.github.tomodahinata/aegis-supabase-rls`, and that the package installs with its pinned dependencies:
-   ```bash
-   tmp=$(mktemp -d) && npm install --prefix "$tmp" --no-save --ignore-scripts --no-audit --no-fund "@aegiskit/mcp@<ver>" && rm -rf "$tmp"   # any error: stop, do not publish to the registry
-   ```
-2. Make sure `server.json` `version` and `packages[0].version` equal that `<ver>`
-   (`packages/mcp/src/server-json.test.ts` fails on any drift).
-3. From `packages/mcp`: `mcp-publisher login github`, then `mcp-publisher publish`.
+`.github/workflows/mcp-registry.yml` does this after every successful Release run on `main` (and on demand:
+*Actions → MCP Registry → Run workflow* on `main`). Both are safe to repeat:
+
+1. `check` (read-only) reads `server.json` at the commit the Release run built (it must be on `main`), and stops
+   if the registry already lists that version (deleted versions included).
+2. It waits up to about 8 minutes for npm to serve `@aegiskit/mcp@<ver>` with that `mcpName`, then installs it
+   with its pinned dependencies (`--ignore-scripts`). Any error stops the run, and nothing is listed.
+3. `publish`, the only job with `id-token: write`, downloads the pinned `mcp-publisher`, checks its sha256, and
+   runs `mcp-publisher login github-oidc`, then `mcp-publisher publish`.
+
+**Why a separate file.** npm accepts an OIDC token minted anywhere in `release.yml` (see
+[Publishing auth](#publishing-auth--npm-trusted-publishing-oidc-tokenless)), and `mcp-publisher` is a
+third-party program that could ask GitHub for a token with any audience. A token minted in `mcp-registry.yml`
+names that file, so npm refuses it. Never move this into `release.yml`, call it from there, or add it as an npm
+Trusted Publisher. Note what the registry grants such a token: publishing under `io.github.tomodahinata/*`,
+from any repository of this owner. `packages/cli/src/release-pipeline.test.ts` pins these properties.
+
+**Recovery.** After a failed Release run, *Re-run failed jobs*: a successful re-run starts this workflow again.
+Otherwise run it by hand as above. If a run fails at the registry, its log has the registry's answer.
+
+**Bumping `mcp-publisher`** (Dependabot does not track it). The registry's releases are mutable, so the workflow
+pins a version and the sha256 of `mcp-publisher_linux_amd64.tar.gz`. Check a new version three ways, and update
+`MCP_PUBLISHER_VERSION` and `MCP_PUBLISHER_SHA256` together only if all three agree:
+
+```bash
+v=v1.8.26; a=mcp-publisher_linux_amd64.tar.gz; b=https://github.com/modelcontextprotocol/registry/releases/download/$v
+curl -fsSLO "$b/$a" && curl -fsSLO "$b/$a.sigstore.json" && curl -fsSLO "$b/registry_${v#v}_checksums.txt"
+cosign verify-blob --bundle "$a.sigstore.json" --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/$v" "$a"
+shasum -a 256 "$a"; grep " $a\$" "registry_${v#v}_checksums.txt"
+gh api "repos/modelcontextprotocol/registry/releases/tags/$v" --jq ".assets[] | select(.name == \"$a\") | .digest"
+```
+
+**By hand** (only when the workflow cannot run): confirm that `npm view @aegiskit/mcp@<ver> mcpName` prints
+`io.github.tomodahinata/aegis-supabase-rls` and that the package installs (`npm install --prefix "$(mktemp -d)"
+--no-save --ignore-scripts --no-audit --no-fund "@aegiskit/mcp@<ver>"`; any error: stop), that `server.json`
+names that `<ver>` (`packages/mcp/src/server-json.test.ts` fails on any drift), then from `packages/mcp` run
+`mcp-publisher login github` and `mcp-publisher publish`.
 
 `server.json` does not need to be inside the npm tarball — `mcp-publisher` reads it from the repository.
 
