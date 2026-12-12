@@ -102,15 +102,15 @@ describe('authz/idor-tainted-scope — ownership filter bound to request input',
     expect(idorFindings(files)).toHaveLength(1);
   });
 
-  it.each([
-    'neq',
-    'in',
-  ])('flags the .%s ownership filter — the whole PostgREST comparison family, not just .eq', (op) => {
-    const files = {
-      '/app/api/d/route.ts': `import { supabase } from '@/lib/supabase';\nexport async function POST(req: Request) {\n  const { uid } = await req.json();\n  const { data } = await supabase.from('docs').select('*').${op}('tenant_id', uid);\n  return Response.json(data);\n}`,
-    };
-    expect(idorFindings(files)).toHaveLength(1);
-  });
+  it.each(['neq', 'in'])(
+    'flags the .%s ownership filter — the whole PostgREST comparison family, not just .eq',
+    (op) => {
+      const files = {
+        '/app/api/d/route.ts': `import { supabase } from '@/lib/supabase';\nexport async function POST(req: Request) {\n  const { uid } = await req.json();\n  const { data } = await supabase.from('docs').select('*').${op}('tenant_id', uid);\n  return Response.json(data);\n}`,
+      };
+      expect(idorFindings(files)).toHaveLength(1);
+    },
+  );
 
   it('reports a multi-column .match({ user_id, tenant_id }) as ONE finding per query site (dedup)', () => {
     const files = {

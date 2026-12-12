@@ -877,14 +877,17 @@ describe('scanSql — an out-of-chain script cannot erase an in-chain finding', 
       'alter table public.n disable row level security;\nalter table public.n rename to n_backup;\ndrop table if exists public.n;',
       'n_backup',
     ],
-  ])('a reset script that leaves %s is a low-confidence rls/table-without-rls in the script', (_name, script, table) => {
-    const path = 'supabase/migrations/archive/reset.sql';
-    const hits = scan(files(path, script)).filter((f) => f.ruleId === 'rls/table-without-rls');
-    expect(hits.map((f) => `${f.file}:${f.range.startLine}:${f.confidence}:${f.evidence}`)).toEqual(
-      [`${path}:2:low:table ${table}`],
-    );
-    expect(hits[0]?.message).toContain('outside the timestamped migration chain');
-  });
+  ])(
+    'a reset script that leaves %s is a low-confidence rls/table-without-rls in the script',
+    (_name, script, table) => {
+      const path = 'supabase/migrations/archive/reset.sql';
+      const hits = scan(files(path, script)).filter((f) => f.ruleId === 'rls/table-without-rls');
+      expect(
+        hits.map((f) => `${f.file}:${f.range.startLine}:${f.confidence}:${f.evidence}`),
+      ).toEqual([`${path}:2:low:table ${table}`]);
+      expect(hits[0]?.message).toContain('outside the timestamped migration chain');
+    },
+  );
 
   it('an out-of-chain GRANT to anon is modeled (additive) and reported where it is written', () => {
     const findings = scan(

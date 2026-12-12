@@ -147,14 +147,12 @@ describe('psql meta-commands', () => {
     expect(m.uninterpreted).toEqual([]);
   });
 
-  it.each([
-    '\\i other.sql',
-    '\\ir other.sql',
-    '\\q',
-    "select 'x' \\gexec",
-  ])('%s runs, or skips, SQL that is not in the file → notice', (sql) => {
-    expect(review(`${sql}\n`)).toEqual(['unmodeled-statement:notice']);
-  });
+  it.each(['\\i other.sql', '\\ir other.sql', '\\q', "select 'x' \\gexec"])(
+    '%s runs, or skips, SQL that is not in the file → notice',
+    (sql) => {
+      expect(review(`${sql}\n`)).toEqual(['unmodeled-statement:notice']);
+    },
+  );
 
   it('SQL text for \\gexec is read', () => {
     expect(

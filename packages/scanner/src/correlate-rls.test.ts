@@ -244,18 +244,21 @@ describe('out-of-chain scripts (parity with scanSql)', () => {
       'drop table public.t; create table public.t (id int primary key, user_id uuid, secret text);',
       '"t" has no Row Level Security',
     ],
-  ])('downgrades %s to low confidence, names the script, and never says "confirmed"', (_label, script, sql, says) => {
-    const findings = correlate({ [CHAIN]: chainSql, [script]: sql });
-    expect(findings.length).toBeGreaterThan(0);
-    const shown = script.replace('/repo/', '');
-    for (const f of findings) {
-      expect(f.ruleId).toBe('rls/exposed-table-access');
-      expect(f.confidence).toBe('low');
-      expect(f.message).not.toContain('confirmed exposure');
-      expect(f.message).toContain(`only if the out-of-chain script ${shown} is run`);
-    }
-    expect(findings.some((f) => f.message.includes(says))).toBe(true);
-  });
+  ])(
+    'downgrades %s to low confidence, names the script, and never says "confirmed"',
+    (_label, script, sql, says) => {
+      const findings = correlate({ [CHAIN]: chainSql, [script]: sql });
+      expect(findings.length).toBeGreaterThan(0);
+      const shown = script.replace('/repo/', '');
+      for (const f of findings) {
+        expect(f.ruleId).toBe('rls/exposed-table-access');
+        expect(f.confidence).toBe('low');
+        expect(f.message).not.toContain('confirmed exposure');
+        expect(f.message).toContain(`only if the out-of-chain script ${shown} is run`);
+      }
+      expect(findings.some((f) => f.message.includes(says))).toBe(true);
+    },
+  );
 
   it("keeps a chain weakness at the chain's confidence when a script repeats or worsens it", () => {
     const noRls = 'create table public.t (id int primary key, user_id uuid, secret text);';

@@ -471,28 +471,29 @@ describe('renderDeltaMarkdown hardMaxChars', () => {
     expect(noteOf(md)).toBeUndefined();
   });
 
-  it.each([
-    1_500, 4_000, 20_000,
-  ])('cut to %i characters: leading high rows, the exact hidden count, the footer last', (hardMaxChars) => {
-    // Notice rows come first in the input, so the count cannot come from the input order.
-    const deltas = [...many(40, 'n', 'notice'), ...many(500, 'h', 'high')];
-    const md = renderDeltaMarkdown(deltas, { hardMaxChars, overflowHint: HINT });
-    expect(md.length).toBeLessThanOrEqual(hardMaxChars);
-    const lines = md.split('\n');
-    expect(lines[0]).toBe(COMMENT_MARKER);
-    expect(lines[1]).toBe('<!-- aegis-policy-diff:conclusion=action-required -->');
-    expect(md).toContain('**540 access-widening changes** (500 high)');
-    const shown = tablesShown(md);
-    expect(shown.length).toBeGreaterThan(0);
-    expect(shown).toEqual(Array.from(shown, (_, i) => `h${i}`));
-    expect(noteOf(md)).toBe(
-      `> Output truncated to ${hardMaxChars} characters: ${500 - shown.length} high-severity rows not shown ` +
-        `(${540 - shown.length} of 540 rows in all). ${HINT}`,
-    );
-    expect(lines.at(-1)).toBe(FOOTER);
-    // No room is wasted: one more row would not have fit.
-    expect(hardMaxChars - md.length).toBeLessThan(80);
-  });
+  it.each([1_500, 4_000, 20_000])(
+    'cut to %i characters: leading high rows, the exact hidden count, the footer last',
+    (hardMaxChars) => {
+      // Notice rows come first in the input, so the count cannot come from the input order.
+      const deltas = [...many(40, 'n', 'notice'), ...many(500, 'h', 'high')];
+      const md = renderDeltaMarkdown(deltas, { hardMaxChars, overflowHint: HINT });
+      expect(md.length).toBeLessThanOrEqual(hardMaxChars);
+      const lines = md.split('\n');
+      expect(lines[0]).toBe(COMMENT_MARKER);
+      expect(lines[1]).toBe('<!-- aegis-policy-diff:conclusion=action-required -->');
+      expect(md).toContain('**540 access-widening changes** (500 high)');
+      const shown = tablesShown(md);
+      expect(shown.length).toBeGreaterThan(0);
+      expect(shown).toEqual(Array.from(shown, (_, i) => `h${i}`));
+      expect(noteOf(md)).toBe(
+        `> Output truncated to ${hardMaxChars} characters: ${500 - shown.length} high-severity rows not shown ` +
+          `(${540 - shown.length} of 540 rows in all). ${HINT}`,
+      );
+      expect(lines.at(-1)).toBe(FOOTER);
+      // No room is wasted: one more row would not have fit.
+      expect(hardMaxChars - md.length).toBeLessThan(80);
+    },
+  );
 
   it('at EVERY limit: within it, and the whole footer and an exact count once they fit', () => {
     const cases = [

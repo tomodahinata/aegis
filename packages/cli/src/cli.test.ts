@@ -73,16 +73,14 @@ describe('aegis CLI — help and version', () => {
 });
 
 describe('aegis CLI — usage errors exit 2 (never 3, never a scan)', () => {
-  it.each([
-    ['--nope'],
-    ['scan', '--format'],
-    ['scan', '--strict=1'],
-    ['scan', '--no-colour'],
-  ])('rejects malformed flags (%s %s) with a --help hint', async (...argv: string[]) => {
-    const { code, err } = await cli(...argv);
-    expect(code).toBe(EXIT.USAGE);
-    expect(err).toContain('Run "aegis --help" for usage.');
-  });
+  it.each([['--nope'], ['scan', '--format'], ['scan', '--strict=1'], ['scan', '--no-colour']])(
+    'rejects malformed flags (%s %s) with a --help hint',
+    async (...argv: string[]) => {
+      const { code, err } = await cli(...argv);
+      expect(code).toBe(EXIT.USAGE);
+      expect(err).toContain('Run "aegis --help" for usage.');
+    },
+  );
 
   it('rejects an unknown command', async () => {
     const { code, err } = await cli('scna');
@@ -96,25 +94,21 @@ describe('aegis CLI — usage errors exit 2 (never 3, never a scan)', () => {
     expect(err).toContain('unexpected argument "other"');
   });
 
-  it.each([
-    'abc',
-    '0',
-    '1e3',
-    '-5',
-    '100001',
-    ' 5',
-  ])('validates --max-requests %j strictly', async (value) => {
-    const { code, err } = await cli(
-      'probe',
-      'http://127.0.0.1:9',
-      '--dry-run',
-      '--cwd',
-      tmp(),
-      `--max-requests=${value}`,
-    );
-    expect(code).toBe(EXIT.USAGE);
-    expect(err).toContain('--max-requests');
-  });
+  it.each(['abc', '0', '1e3', '-5', '100001', ' 5'])(
+    'validates --max-requests %j strictly',
+    async (value) => {
+      const { code, err } = await cli(
+        'probe',
+        'http://127.0.0.1:9',
+        '--dry-run',
+        '--cwd',
+        tmp(),
+        `--max-requests=${value}`,
+      );
+      expect(code).toBe(EXIT.USAGE);
+      expect(err).toContain('--max-requests');
+    },
+  );
 
   it('validates --max-chars before running git', async () => {
     const { code, err } = await cli('diff', tmp(), '--base', 'main', '--max-chars', '10');
@@ -124,21 +118,23 @@ describe('aegis CLI — usage errors exit 2 (never 3, never a scan)', () => {
 });
 
 describe('aegis CLI — target validation (fail closed, not "no findings")', () => {
-  it.each([
-    'scan',
-    'ci',
-    'fix',
-    'init',
-    'doctor',
-    'report',
-    'diff',
-  ])('%s on a missing path exits 2 with "path not found"', async (command) => {
-    const missing = join(tmp(), 'does-not-exist');
-    const { code, err, out } = await cli(command, missing, '--framework', 'soc2', '--base', 'main');
-    expect(code).toBe(EXIT.USAGE);
-    expect(err).toContain(`path not found: ${missing}`);
-    expect(out).not.toMatch(/No security findings/);
-  });
+  it.each(['scan', 'ci', 'fix', 'init', 'doctor', 'report', 'diff'])(
+    '%s on a missing path exits 2 with "path not found"',
+    async (command) => {
+      const missing = join(tmp(), 'does-not-exist');
+      const { code, err, out } = await cli(
+        command,
+        missing,
+        '--framework',
+        'soc2',
+        '--base',
+        'main',
+      );
+      expect(code).toBe(EXIT.USAGE);
+      expect(err).toContain(`path not found: ${missing}`);
+      expect(out).not.toMatch(/No security findings/);
+    },
+  );
 
   it('rejects a missing --cwd', async () => {
     const missing = join(tmp(), 'nope');
@@ -160,18 +156,16 @@ describe('aegis CLI — target validation (fail closed, not "no findings")', () 
     expect(err).toContain(join(root, 'app'));
   });
 
-  it.each([
-    ['scan'],
-    ['ci'],
-    ['fix'],
-    ['report', '--framework', 'soc2'],
-  ])('%s on a directory with nothing to scan exits 2', async (...argv: string[]) => {
-    const empty = tmp({ 'README.md': '# not code\n' });
-    const { code, err } = await cli(...argv, empty);
-    expect(code).toBe(EXIT.USAGE);
-    expect(err).toContain('no scannable files');
-    expect(err).toContain('--allow-empty');
-  });
+  it.each([['scan'], ['ci'], ['fix'], ['report', '--framework', 'soc2']])(
+    '%s on a directory with nothing to scan exits 2',
+    async (...argv: string[]) => {
+      const empty = tmp({ 'README.md': '# not code\n' });
+      const { code, err } = await cli(...argv, empty);
+      expect(code).toBe(EXIT.USAGE);
+      expect(err).toContain('no scannable files');
+      expect(err).toContain('--allow-empty');
+    },
+  );
 
   it('--allow-empty accepts an empty directory with a loud warning', async () => {
     const { code, err } = await cli('scan', tmp(), '--allow-empty');
@@ -288,17 +282,17 @@ describe.runIf(canLockDirectories)(
       }
     }
 
-    it.each([
-      'scan',
-      'ci',
-    ])('%s exits 2 naming an unreadable supabase/migrations', async (command) => {
-      const root = tmp({ ...PAGE, 'supabase/migrations/0001.sql': RLS_GAP });
-      const dir = join(root, 'supabase', 'migrations');
-      const { code, out, err } = await whileLocked(dir, () => cli(command, root));
-      expect(code).toBe(EXIT.USAGE);
-      expect(err).toContain(`cannot read directory ${dir} (EACCES)`);
-      expect(out).not.toMatch(/No security findings/);
-    });
+    it.each(['scan', 'ci'])(
+      '%s exits 2 naming an unreadable supabase/migrations',
+      async (command) => {
+        const root = tmp({ ...PAGE, 'supabase/migrations/0001.sql': RLS_GAP });
+        const dir = join(root, 'supabase', 'migrations');
+        const { code, out, err } = await whileLocked(dir, () => cli(command, root));
+        expect(code).toBe(EXIT.USAGE);
+        expect(err).toContain(`cannot read directory ${dir} (EACCES)`);
+        expect(out).not.toMatch(/No security findings/);
+      },
+    );
 
     it('scan warns about any other unreadable directory and still gates on what it read', async () => {
       const root = tmp({ ...PAGE, 'data/x.ts': 'x', 'supabase/migrations/0001.sql': RLS_GAP });
@@ -370,13 +364,13 @@ describe('aegis CLI — diff --max-chars applies to markdown only', () => {
     expect(err).not.toContain('only applies');
   });
 
-  it.each([
-    '1999',
-    '10000001',
-  ])('rejects --max-chars %s outside its documented range', async (n) => {
-    const { code, err } = await cli('diff', tmp(), '--base', 'main', '--max-chars', n);
-    expect(code).toBe(EXIT.USAGE);
-    expect(err).toContain('expected an integer 2000-10000000');
-    expect(HELP).toContain('2000-10000000');
-  });
+  it.each(['1999', '10000001'])(
+    'rejects --max-chars %s outside its documented range',
+    async (n) => {
+      const { code, err } = await cli('diff', tmp(), '--base', 'main', '--max-chars', n);
+      expect(code).toBe(EXIT.USAGE);
+      expect(err).toContain('expected an integer 2000-10000000');
+      expect(HELP).toContain('2000-10000000');
+    },
+  );
 });
