@@ -33,14 +33,14 @@
     "@changesets/cli": "^3.1.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.5.3",
+    "@biomejs/biome": "2.6.10",
     "@commitlint/cli": "^21.3.0",
     "@commitlint/config-conventional": "^21.3.0",
     "@vitest/coverage-v8": "catalog:",
-    "lefthook": "^2.1.10",
-    "turbo": "^2.10.4",
+    "lefthook": "^2.3.2",
+    "turbo": "^2.11.14",
     "typescript": "catalog:",
-    "vite": "^8.4.1",
+    "vite": "^8.4.2",
     "vitest": "catalog:"
   },
   "pnpm": {
