@@ -1,0 +1,222 @@
+name: MCP Registry
+
+# Lists @aegiskit/mcp in the official MCP Registry (registry.modelcontextprotocol.io) once npm serves the
+# version packages/mcp/server.json names:
+#
+#   check    (contents: read)  registry already has server.json's version → done
+#                              npm serves it with the matching mcpName and it installs → publish
+#   publish  (id-token: write) pinned, sha256-checked mcp-publisher: `login github-oidc`, then `publish`
+#
+# A SEPARATE FILE ON PURPOSE. npm Trusted Publishing for every @aegiskit/* package names release.yml, and
+# npm checks the calling workflow's file name: a token minted in any job of a release.yml run, or in a
+# reusable workflow it calls, is one npm would accept, and mcp-publisher (a third-party binary) can ask
+# GitHub for a token with any audience. Every claim of a token minted here names mcp-registry.yml, so npm
+# refuses it. Never call this file from release.yml, and never add it as an npm Trusted Publisher.
+#
+# The registry grants a GitHub OIDC token publish rights on io.github.<repository owner>/*: every server
+# of this owner, from any of its repositories, not just this one.
+#
+# Triggers: the publish job's tags and Releases are created with GITHUB_TOKEN, so they start no workflow.
+# workflow_run on "Release" does: Release is started by the human push that merges the Version PR.
+# workflow_dispatch (from main) is the manual retry.
+on:
+  workflow_run:
+    workflows: [Release] # release.yml `name:`; renaming it silently stops this trigger
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+# The registry is global: one run at a time, and never cancel an in-flight publish.
+concurrency:
+  group: mcp-registry
+  cancel-in-progress: false
+
+# Nothing by default; each job asks for exactly what it uses.
+permissions: {}
+
+env:
+  SERVER_JSON: packages/mcp/server.json
+  REGISTRY: https://registry.modelcontextprotocol.io
+
+jobs:
+  check:
+    name: check registry and npm
+    # Automatic runs only after a successful Release run started by a push to main of THIS repository. A
+    # fork pull request can rename its own workflow "Release" (and name its branch main); its run must
+    # never reach `publish`, which publishes whatever server.json it checks out.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read # check out the repo; ask the API whether the commit is on main
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+      name: ${{ steps.manifest.outputs.name }}
+      version: ${{ steps.manifest.outputs.version }}
+      publish: ${{ steps.state.outputs.publish }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      # The commit the Release run built (workflow_run), or main's head (dispatch). Either must be on main.
+      - name: Pin the commit
+        id: commit
+        env:
+          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::not a commit sha: $SHA"; exit 1; }
+          status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$SHA...main" --jq .status)"
+          [[ "$status" == identical || "$status" == ahead ]] || { echo "::error::$SHA is not on main ($status)"; exit 1; }
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.commit.outputs.sha }}
+          persist-credentials: false
+
+      # packages/mcp/src/server-json.test.ts pins the rest of server.json; this only reads what the jobs use.
+      - name: Read server.json
+        id: manifest
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$SERVER_JSON: $1"; exit 1; }
+          name="$(jq -r '.name // ""' "$SERVER_JSON")"
+          version="$(jq -r '.version // ""' "$SERVER_JSON")"
+          [[ "$name" =~ ^io\.github\.${GITHUB_REPOSITORY_OWNER}/[A-Za-z0-9._-]+$ ]] || fail "name '$name' is not under io.github.$GITHUB_REPOSITORY_OWNER/"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || fail "version '$version' is not an exact semver"
+          jq -e --arg v "$version" '[.packages[]?] | length == 1 and .[0].registryType == "npm" and .[0].identifier == "@aegiskit/mcp" and .[0].version == $v' "$SERVER_JSON" > /dev/null \
+            || fail "must list exactly one package, npm @aegiskit/mcp@$version"
+          { echo "name=$name"; echo "version=$version"; } >> "$GITHUB_OUTPUT"
+
+      # Publishing is create-only (an existing version is refused with 400), so skip when the registry has
+      # it, deleted versions included: the registry refuses to re-publish those too.
+      - name: Compare with the registry and npm
+        id: state
+        env:
+          NAME: ${{ steps.manifest.outputs.name }}
+          VERSION: ${{ steps.manifest.outputs.version }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/state.json"
+          get() { local c; c="$(curl -sS --proto '=https' --max-time 20 -o "$out" -w '%{http_code}' "$1")" || c=000; echo "$c"; }
+          code=000
+          for delay in 0 5 15 30; do
+            sleep "$delay"
+            code="$(get "$REGISTRY/v0.1/servers/${NAME/\//%2F}/versions/$VERSION?include_deleted=true")"
+            [[ "$code" == 200 || "$code" == 404 ]] && break
+          done
+          case "$code" in
+            200) echo "::notice::$NAME@$VERSION is already in the MCP Registry"
+                 echo "publish=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
+            404) ;;
+            *) echo "::error::the MCP Registry answered $code for $NAME@$VERSION"; exit 1 ;;
+          esac
+          # The registry reads mcpName from the package AS PUBLISHED; a fresh version can take a while to show.
+          for delay in 0 15 30 60 120 240; do
+            sleep "$delay"
+            code="$(get "https://registry.npmjs.org/@aegiskit%2Fmcp/$VERSION")"
+            if [[ "$code" == 200 ]]; then
+              jq -e --arg v "$VERSION" --arg n "$NAME" '.version == $v and .mcpName == $n' "$out" > /dev/null \
+                || { echo "::error::npm @aegiskit/mcp@$VERSION does not carry mcpName $NAME"; exit 1; }
+              echo "publish=true" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            echo "npm answered $code for @aegiskit/mcp@$VERSION"
+          done
+          echo "::error::npm does not serve @aegiskit/mcp@$VERSION after about 8 minutes: release it first (RELEASING.md)"
+          exit 1
+
+      # RELEASING.md's gate: the published package must install with its pinned dependencies. No lifecycle
+      # script runs, and this job holds no OIDC token and no write token.
+      - name: Install the published package
+        if: steps.state.outputs.publish == 'true'
+        env:
+          VERSION: ${{ steps.manifest.outputs.version }}
+        run: npm install --prefix "$RUNNER_TEMP/install-check" --no-save --ignore-scripts --no-audit --no-fund "@aegiskit/mcp@$VERSION"
+
+  publish:
+    name: publish to the MCP Registry
+    needs: check
+    if: needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # check out the repo
+      id-token: write # mcp-publisher login github-oidc: this job, and only this job
+    env:
+      NAME: ${{ needs.check.outputs.name }}
+      VERSION: ${{ needs.check.outputs.version }}
+      # Bump both together, by hand (Dependabot does not see this). The sha256 of
+      # mcp-publisher_linux_amd64.tar.gz was checked against the release's checksums file, the GitHub asset
+      # digest and the asset's Sigstore bundle (signer: the registry's release.yml at this tag). The
+      # registry's releases are mutable: never download a version without its pinned hash.
+      MCP_PUBLISHER_VERSION: v1.8.26
+      MCP_PUBLISHER_SHA256: 0236fbded8db89b856ac1497158895350e29343e57d6106647ee30cd570af2e6
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+          persist-credentials: false
+
+      - name: Check server.json is the one checked
+        run: |
+          jq -e --arg n "$NAME" --arg v "$VERSION" '.name == $n and .version == $v' "$SERVER_JSON" > /dev/null \
+            || { echo "::error::$SERVER_JSON is not $NAME@$VERSION"; exit 1; }
+
+      - name: Download mcp-publisher and check its sha256
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/mcp-publisher"
+          archive="$dir/mcp-publisher_linux_amd64.tar.gz"
+          mkdir -p "$dir"
+          curl --fail --location --silent --show-error --proto '=https' --max-time 120 --retry 3 --output "$archive" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/$MCP_PUBLISHER_VERSION/mcp-publisher_linux_amd64.tar.gz"
+          echo "$MCP_PUBLISHER_SHA256  $archive" | sha256sum --check --strict
+          tar -xzf "$archive" -C "$dir" --no-same-owner mcp-publisher
+          rm "$archive"
+
+      # `login github-oidc` exchanges a GitHub OIDC token (audience: the registry) for a registry token that
+      # lasts five minutes, kept in ~/.config/mcp-publisher/ on this ephemeral runner; each attempt logs in
+      # afresh. A retry is safe: publishing is create-only, and a version that is there by now counts as done.
+      - name: Publish server.json
+        working-directory: packages/mcp
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/mcp-publisher/mcp-publisher"
+          listed() {
+            local c
+            c="$(curl -sS --proto '=https' --max-time 20 -o /dev/null -w '%{http_code}' \
+              "$REGISTRY/v0.1/servers/${NAME/\//%2F}/versions/$VERSION?include_deleted=true")" || c=000
+            [[ "$c" == 200 ]]
+          }
+          for delay in 0 20 60; do
+            sleep "$delay"
+            if "$bin" login github-oidc && "$bin" publish; then exit 0; fi
+            if listed; then echo "::warning::$NAME@$VERSION was already in the registry"; exit 0; fi
+          done
+          echo "::error::could not publish $NAME@$VERSION to the MCP Registry after 3 attempts"
+          exit 1
+
+      - name: Summarize
+        if: always()
+        run: |
+          set -uo pipefail
+          meta="$(curl -sS --proto '=https' --max-time 20 "$REGISTRY/v0.1/servers/${NAME/\//%2F}/versions/$VERSION" \
+            | jq -c '._meta["io.modelcontextprotocol.registry/official"] // "not listed"' 2>/dev/null || echo '"unknown"')"
+          {
+            echo "### MCP Registry"
+            echo "server: \`$NAME@$VERSION\`"
+            echo "registry: \`$meta\`"
+          } >> "$GITHUB_STEP_SUMMARY"

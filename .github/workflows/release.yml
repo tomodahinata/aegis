@@ -5,20 +5,24 @@ name: Release
 #   select-mode ──┬─ mode=version → version  bump versions + CHANGELOGs, update the Version PR
 #   (read-only)   ├─ mode=publish → pack     build, then `changeset pack` → tarballs (artifact) + SBOM
 #                 │                  └─ publish  check the tarballs, then `changeset publish --from-pack-dir`
+#                 │                       └─ latest-release  the newest vX.Y.Z Action release → latest again
 #                 └─ mode=none    → nothing to version or publish (also when every changeset is empty)
 #
-# `id-token: write` exists ONLY on `publish`. The jobs that can write (version, publish) install only the
-# Changesets CLI and its lockfile-pinned dependencies (frozen lockfile, --ignore-scripts, no cache, no workspace
-# package): no build tool and no install script runs where a write token or an OIDC token exists. Build tools
-# run in `pack`, which can write nothing; `publish` trusts nothing `pack` uploads until a step that runs only
-# bash, jq, tar and coreutils has checked it against the plan select-mode computed and re-packed each tarball
-# from the checked files (see that step). This narrows what a compromised dependency can reach; it is not a
-# sandbox — what `pack` builds is what ships, and CI on the pull request remains the gate for that.
+# `id-token: write` exists ONLY on `publish`. The jobs that can write (version, publish, latest-release)
+# install at most the Changesets CLI and its lockfile-pinned dependencies (frozen lockfile, --ignore-scripts,
+# no cache, no workspace package): no build tool and no install script runs where a write token or an OIDC
+# token exists. Build tools run in `pack`, which can write nothing; `publish` trusts nothing `pack` uploads
+# until a step that runs only bash, jq, tar and coreutils has checked it against the plan select-mode computed
+# and re-packed each tarball from the checked files (see that step). This narrows what a compromised
+# dependency can reach; it is not a sandbox — what `pack` builds is what ships, and CI on the pull request
+# remains the gate for that.
 # packages/cli/src/release-pipeline.test.ts pins these properties.
 #
 # Publishing is TOKENLESS via npm Trusted Publishing (OIDC). Every @aegiskit/* package's Trusted Publisher
 # names tomodahinata/aegis · release.yml with no environment: keep this filename, and do not give `publish`
-# an `environment:` without updating every Trusted Publisher first.
+# an `environment:` without updating every Trusted Publisher first. npm accepts an OIDC token minted in ANY job
+# of this file, or in a reusable workflow it calls, so the MCP Registry listing (a third-party binary with its
+# own OIDC token) runs in mcp-registry.yml after this workflow, never here.
 on:
   push:
     branches: [main]
@@ -273,3 +277,37 @@ jobs:
             echo "${PACKAGES:-[]}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # changesets/action/publish creates each @aegiskit/* GitHub Release as the repository's latest (the API's
+  # make_latest defaults to true) and has no input to change that. The GitHub Marketplace listing shows the
+  # repository's latest release and offers its tag as "Use latest version", so every publish would put a
+  # package tag there instead of the Action. This job makes the newest vX.Y.Z Action release the latest
+  # again, also after a failed publish, which may have created some releases before it failed.
+  latest-release:
+    name: keep the Action release latest
+    needs: publish
+    if: ${{ !cancelled() && (needs.publish.result == 'success' || needs.publish.result == 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # set a release's latest flag (still editable on an immutable release)
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      # No checkout and no install: only gh, grep, sort and tail run where this write token exists.
+      - name: Make the newest Action release the latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
+            | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n 1)"
+          if [[ -z "$tag" ]]; then echo "::notice::no vX.Y.Z release to keep latest"; exit 0; fi
+          latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2> /dev/null || true)"
+          if [[ "$latest" == "$tag" ]]; then echo "$tag is already the latest release"; exit 0; fi
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq .id)"
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -f make_latest=true --silent
+          echo "made $tag the latest release (was ${latest:-none})"

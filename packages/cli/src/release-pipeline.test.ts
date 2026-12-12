@@ -1,9 +1,11 @@
 /**
- * Release pipeline guarantees: `.github/workflows/release.yml`, `.github/actions/setup/action.yml`, the root
- * `package.json` and `.changeset/config.json`. The OIDC token that publishes `@aegiskit/*` to npm (Trusted
- * Publishing) must exist in exactly one job; the jobs that can write install only the Changesets CLI and its
- * lockfile-pinned dependencies, so no build tool or install script runs where a write or OIDC token exists;
- * and the publish job checks everything the build job uploaded before the CLI reads it. These are guards
+ * Release pipeline guarantees: `.github/workflows/release.yml`, `.github/workflows/mcp-registry.yml`,
+ * `.github/actions/setup/action.yml`, the root `package.json` and `.changeset/config.json`. The OIDC token that
+ * publishes `@aegiskit/*` to npm (Trusted Publishing) must exist in exactly one job; the jobs that can write
+ * install at most the Changesets CLI and its lockfile-pinned dependencies, so no build tool, install script or
+ * downloaded program runs where a write or OIDC token exists; the publish job checks everything the build job
+ * uploaded before the CLI reads it; and the MCP Registry listing, which runs a downloaded program with an OIDC
+ * token of its own, stays in a separate workflow file, where npm does not accept that token. These are guards
  * against an honest mistake in a later edit, not against a hostile one (a pull request can edit this file
  * too). Each check fails on a synthetic violation and passes on the real files. The workflow is read line
  * by line, the way `action-contract.test.ts` reads `action.yml`.
@@ -18,8 +20,8 @@ const read = (path: string): string => readFileSync(join(REPO_ROOT, path), 'utf8
 
 /** The one job allowed to mint an OIDC token. */
 const PUBLISH_JOB = 'publish';
-/** Jobs that hold a write or OIDC token, or decide what is published: they install only the CLI. */
-const CLI_ONLY_JOBS = ['select-mode', 'version', PUBLISH_JOB];
+/** Jobs that hold a write or OIDC token, or decide what is published: they install at most the CLI. */
+const CLI_ONLY_JOBS = ['select-mode', 'version', PUBLISH_JOB, 'latest-release'];
 /** The actions each CLI-only job may use, besides harden-runner, checkout and the setup composite. */
 const JOB_ACTIONS: Readonly<Record<string, readonly string[]>> = {
   'select-mode': ['changesets/action/select-mode'],
@@ -54,6 +56,9 @@ const CODE_RUNNERS = new Set([
   'source',
   '.',
 ]);
+/** Programs that fetch code. A CLI-only job must not start one, nor a program named by a path or variable. */
+const DOWNLOADERS = new Set(['curl', 'wget']);
+const PATH_PROGRAM = /^(?:\/|\.\.?\/|~|\$)/;
 /** The install the CLI-only jobs get from the setup composite. */
 const CLI_ONLY_INSTALL = 'pnpm install --frozen-lockfile --ignore-scripts --prod --filter aegis';
 /** Only the default `ci` install may restore the shared pnpm-store cache. */
@@ -88,7 +93,7 @@ const withoutComment = (line: string): string => line.replace(/\s+#.*$/, '');
 function splitWorkflow(workflow: string): { top: string; jobs: Map<string, string> } {
   const lines = workflow.split('\n').filter((line) => !line.trimStart().startsWith('#'));
   const start = lines.indexOf('jobs:');
-  if (start < 0) throw new Error('release.yml: no top-level `jobs:`');
+  if (start < 0) throw new Error('workflow: no top-level `jobs:`');
   const jobs = new Map<string, string>();
   let id: string | undefined;
   for (const line of lines.slice(start + 1)) {
@@ -99,7 +104,7 @@ function splitWorkflow(workflow: string): { top: string; jobs: Map<string, strin
     } else if (id !== undefined) {
       jobs.set(id, `${jobs.get(id)}${line}\n`);
     } else if (line.trim() !== '') {
-      throw new Error(`release.yml: unexpected line before the first job: ${line}`);
+      throw new Error(`workflow: unexpected line before the first job: ${line}`);
     }
   }
   return { top: lines.slice(0, start).join('\n'), jobs };
@@ -131,12 +136,14 @@ function runLines(job: string): string[] {
 }
 
 /**
- * The program each command on a shell line starts: the line is split at `&&`, `||`, `;`, `|`, `$(` and
- * backticks, leading `VAR=value` assignments and quotes are dropped. Close enough for honest edits such as
+ * The program each command on a shell line starts: a `[[ … ]]` test is emptied (its `&&` and `||` join
+ * conditions, not commands), the line is split at `&&`, `||`, `;`, `|`, `$(` and backticks, leading
+ * `VAR=value` assignments and quotes are dropped. Close enough for honest edits such as
  * `cd pkg && pnpm build` or `CI=1 pnpm build`; it is not a shell parser.
  */
 function programsOf(line: string): string[] {
   return line
+    .replace(/\[\[.*?\]\]/g, '[[ ]]')
     .split(/&&|\|\||;|\||\$\(|`/)
     .map((part) =>
       part
@@ -166,20 +173,34 @@ function stepsOf(job: string): string[] {
 const stepName = (step: string): string =>
   /name:\s*(.+)/.exec(step)?.[1]?.trim() ?? usesOf(step)[0] ?? '?';
 
+const ID_TOKEN_WRITE = /["']?id-token["']?\s*:\s*["']?write\b/;
+const WRITE_ALL = /^\s*permissions:\s*["']?write-all["']?\s*$/m;
+const ANY_WRITE = /^\s*["']?[\w-]+["']?\s*:\s*["']?write["']?\s*$/m;
+/** A job-level `uses:` calls a reusable workflow, which npm trusts as the caller (release.yml). */
+const REUSABLE_CALL = /^ {4}uses:/m;
+
+const jobLines = (job: string): string => job.split('\n').map(withoutComment).join('\n');
+
 /** What breaks "only the publish job mints an OIDC token; write-capable jobs run no project code". */
 function oidcViolations(workflow: string): string[] {
   const { top, jobs } = splitWorkflow(workflow);
-  const ID_TOKEN_WRITE = /["']?id-token["']?\s*:\s*["']?write\b/;
-  const WRITE_ALL = /^\s*permissions:\s*["']?write-all["']?\s*$/m;
   const violations: string[] = [];
   if (!/^permissions:\s*\{\}\s*$/m.test(top)) {
     violations.push('workflow-level permissions must be {} (each job asks for its own)');
   }
   if (ID_TOKEN_WRITE.test(top)) violations.push('id-token: write at workflow level');
   for (const [id, job] of jobs) {
-    const lines = job.split('\n').map(withoutComment).join('\n');
+    const lines = jobLines(job);
     if (id !== PUBLISH_JOB && (ID_TOKEN_WRITE.test(lines) || WRITE_ALL.test(lines))) {
       violations.push(`${id}: id-token: write outside the ${PUBLISH_JOB} job`);
+    }
+    if (!CLI_ONLY_JOBS.includes(id) && ANY_WRITE.test(lines)) {
+      violations.push(`${id}: can write but is not one of the CLI-only jobs`);
+    }
+    if (REUSABLE_CALL.test(lines)) {
+      violations.push(
+        `${id}: calls a reusable workflow (npm accepts its OIDC token as release.yml's)`,
+      );
     }
   }
   for (const id of CLI_ONLY_JOBS) {
@@ -199,8 +220,14 @@ function oidcViolations(workflow: string): string[] {
       violations.push(`${id}: every setup must use \`install: changesets-cli\``);
     }
     for (const command of runLines(job)) {
-      for (const program of programsOf(command).filter((p) => CODE_RUNNERS.has(p))) {
+      const programs = programsOf(command);
+      for (const program of programs.filter((p) => CODE_RUNNERS.has(p))) {
         violations.push(`${id}: runs \`${program}\` in \`${command}\``);
+      }
+      for (const program of programs.filter((p) => DOWNLOADERS.has(p) || PATH_PROGRAM.test(p))) {
+        violations.push(
+          `${id}: runs a downloaded or path program \`${program}\` in \`${command}\``,
+        );
       }
     }
   }
@@ -249,6 +276,95 @@ function oidcViolations(workflow: string): string[] {
     if (checkStep >= 0 && publishStep >= 0 && !sameDir) {
       violations.push(`${PUBLISH_JOB}: download, check and publish must use ${PACK_DIR}`);
     }
+  }
+  return violations;
+}
+
+/** The MCP Registry workflow's one OIDC job, and the only actions its jobs may use. */
+const REGISTRY_PUBLISH_JOB = 'publish';
+const REGISTRY_ACTIONS = new Set(['step-security/harden-runner', 'actions/checkout']);
+/** What the `check` job's `if:` must require of a workflow_run before anything is published. */
+const REGISTRY_GATES = [
+  "github.event.workflow_run.conclusion == 'success'",
+  "github.event.workflow_run.event == 'push'",
+  'github.event.workflow_run.head_repository.full_name == github.repository',
+];
+
+/** The keys a job sets to `write`, such as `contents` or `id-token`. */
+const writeKeys = (lines: string): string[] =>
+  [...lines.matchAll(/^\s*["']?([\w-]+)["']?\s*:\s*["']?write["']?\s*$/gm)].map(
+    (m) => m[1] as string,
+  );
+
+/** The events under the workflow's top-level `on:`. */
+function triggersOf(top: string): string[] {
+  const lines = top.split('\n');
+  const start = lines.indexOf('on:');
+  if (start < 0) return [];
+  const triggers: string[] = [];
+  for (const line of lines.slice(start + 1)) {
+    if (/^\S/.test(line)) break;
+    const trigger = /^ {2}([\w-]+):/.exec(line);
+    if (trigger) triggers.push(trigger[1] as string);
+  }
+  return triggers;
+}
+
+/**
+ * What breaks "the MCP Registry workflow mints its OIDC token in one job, which runs only the pinned, checked
+ * mcp-publisher binary, and only after a successful Release run pushed to main in this repository".
+ * `releaseName` is release.yml's `name:`, which `workflow_run` watches by name.
+ */
+function registryViolations(workflow: string, releaseName: string): string[] {
+  const { top, jobs } = splitWorkflow(workflow);
+  const violations: string[] = [];
+  if (!/^permissions:\s*\{\}\s*$/m.test(top)) {
+    violations.push('workflow-level permissions must be {} (each job asks for its own)');
+  }
+  if (ID_TOKEN_WRITE.test(top)) violations.push('id-token: write at workflow level');
+  const triggers = triggersOf(top).join(', ');
+  if (triggers !== 'workflow_run, workflow_dispatch') {
+    violations.push(`the triggers must be workflow_run and workflow_dispatch, got [${triggers}]`);
+  }
+  const watched = /^\s*workflows:\s*\[([^\]]*)\]/m.exec(top)?.[1]?.trim() ?? '';
+  if (watched !== releaseName) {
+    violations.push(`workflow_run must watch [${releaseName}], got [${watched}]`);
+  }
+  for (const [id, job] of jobs) {
+    const lines = jobLines(job);
+    for (const key of writeKeys(lines)) {
+      if (key !== 'id-token' || id !== REGISTRY_PUBLISH_JOB)
+        violations.push(`${id}: ${key}: write`);
+    }
+    if (WRITE_ALL.test(lines)) violations.push(`${id}: permissions: write-all`);
+    for (const action of usesOf(job).filter((u) => !REGISTRY_ACTIONS.has(u))) {
+      violations.push(`${id}: uses ${action}`);
+    }
+  }
+  const check = jobs.get('check') ?? '';
+  for (const gate of REGISTRY_GATES.filter((g) => !check.includes(g))) {
+    violations.push(`check: its if: must require ${gate}`);
+  }
+  const publish = jobs.get(REGISTRY_PUBLISH_JOB);
+  if (publish === undefined) return [...violations, `no \`${REGISTRY_PUBLISH_JOB}\` job`];
+  if (!/^ {4}needs:\s*check\s*$/m.test(publish)) {
+    violations.push(`${REGISTRY_PUBLISH_JOB}: must need the check job`);
+  }
+  for (const command of runLines(publish)) {
+    for (const program of programsOf(command).filter((p) => CODE_RUNNERS.has(p))) {
+      violations.push(`${REGISTRY_PUBLISH_JOB}: runs \`${program}\` in \`${command}\``);
+    }
+  }
+  if (!/^\s*MCP_PUBLISHER_SHA256:\s*[0-9a-f]{64}\s*$/m.test(publish)) {
+    violations.push(`${REGISTRY_PUBLISH_JOB}: MCP_PUBLISHER_SHA256 must be a sha256 in hex`);
+  }
+  const code = jobLines(publish);
+  const verified = code.indexOf('sha256sum --check');
+  const used = [code.indexOf('tar -xzf'), code.indexOf('login github-oidc')];
+  if (verified < 0 || used.some((at) => at < 0 || at < verified)) {
+    violations.push(
+      `${REGISTRY_PUBLISH_JOB}: must check the download's sha256 before extracting or running it`,
+    );
   }
   return violations;
 }
@@ -375,7 +491,14 @@ ${SETUP}      - uses: changesets/action/version@0000000
         with:
           install: release-build
       - run: pnpm build
-${PUBLISH_OK}`;
+${PUBLISH_OK}  latest-release:
+    needs: publish
+    permissions:
+      contents: write
+    steps:
+      - uses: step-security/harden-runner@0000000 # v2
+      - run: gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -f make_latest=true
+`;
 const withPublish = (publish: string): string => WORKFLOW_OK.replace(PUBLISH_OK, publish);
 
 describe('release pipeline checks fire on a synthetic violation', () => {
@@ -500,6 +623,38 @@ describe('release pipeline checks fire on a synthetic violation', () => {
     ).toEqual(['publish: must check the artifact ids before downloading']);
   });
 
+  it('flags a write-capable job outside the CLI-only list, and a reusable workflow call', () => {
+    expect(
+      oidcViolations(
+        `${WORKFLOW_OK}  extra:\n    permissions:\n      pull-requests: write\n    steps:\n      - run: echo\n`,
+      ),
+    ).toEqual(['extra: can write but is not one of the CLI-only jobs']);
+    expect(
+      oidcViolations(`${WORKFLOW_OK}  registry:\n    uses: ./.github/workflows/mcp-registry.yml\n`),
+    ).toEqual([
+      "registry: calls a reusable workflow (npm accepts its OIDC token as release.yml's)",
+    ]);
+  });
+
+  it('flags a downloaded or path program in a CLI-only job', () => {
+    expect(
+      oidcViolations(
+        withPublish(
+          PUBLISH_OK.replace(
+            'echo "### npm publish"',
+            'curl -fsSLO "$URL" && tar -xzf x.tgz && ./mcp-publisher login github-oidc',
+          ),
+        ),
+      ),
+    ).toEqual([
+      'publish: runs a downloaded or path program `curl` in `curl -fsSLO "$URL" && tar -xzf x.tgz && ./mcp-publisher login github-oidc`',
+      'publish: runs a downloaded or path program `./mcp-publisher` in `curl -fsSLO "$URL" && tar -xzf x.tgz && ./mcp-publisher login github-oidc`',
+    ]);
+    expect(
+      oidcViolations(withPublish(PUBLISH_OK.replace('echo "### npm publish"', '"$bin" publish'))),
+    ).toEqual(['publish: runs a downloaded or path program `$bin"` in `"$bin" publish`']);
+  });
+
   it('flags a missing job and a layout it cannot read', () => {
     expect(oidcViolations(withPublish(''))).toEqual(['no `publish` job']);
     expect(() => oidcViolations('permissions: {}\njobs:\n    stray: 1\n')).toThrow(
@@ -558,9 +713,127 @@ describe('release pipeline checks fire on a synthetic violation', () => {
   });
 });
 
+const SHA256 = 'a'.repeat(64);
+const REGISTRY_OK = `name: MCP Registry
+on:
+  workflow_run:
+    workflows: [Release] # release.yml's name
+    types: [completed]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  check:
+    if: >-
+      ${REGISTRY_GATES.join(' &&\n      ')}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@0000000 # v7
+      - run: npm install --prefix "$RUNNER_TEMP/x" --ignore-scripts "@aegiskit/mcp@$VERSION"
+  publish:
+    needs: check
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_PUBLISHER_SHA256: ${SHA256}
+    steps:
+      - uses: step-security/harden-runner@0000000 # v2
+      - run: |
+          echo "$MCP_PUBLISHER_SHA256  a.tgz" | sha256sum --check --strict
+          tar -xzf a.tgz mcp-publisher
+      - run: |
+          "$bin" login github-oidc && "$bin" publish
+`;
+
+describe('MCP Registry workflow checks fire on a synthetic violation', () => {
+  it('accepts a clean synthetic workflow', () => {
+    expect(registryViolations(REGISTRY_OK, 'Release')).toEqual([]);
+  });
+
+  it('flags an OIDC token or a write token outside the publish job', () => {
+    expect(
+      registryViolations(
+        REGISTRY_OK.replace(
+          '      contents: read\n    steps:',
+          '      id-token: write\n    steps:',
+        ),
+        'Release',
+      ),
+    ).toEqual(['check: id-token: write']);
+    expect(
+      registryViolations(
+        REGISTRY_OK.replace(
+          '      contents: read\n      id-token',
+          '      contents: write\n      id-token',
+        ),
+        'Release',
+      ),
+    ).toEqual(['publish: contents: write']);
+  });
+
+  it('flags a trigger a pull request can start, and a watched name that is not Release', () => {
+    expect(
+      registryViolations(
+        REGISTRY_OK.replace('  workflow_dispatch:', '  pull_request_target:'),
+        'Release',
+      ),
+    ).toEqual([
+      'the triggers must be workflow_run and workflow_dispatch, got [workflow_run, pull_request_target]',
+    ]);
+    expect(registryViolations(REGISTRY_OK, 'Publish')).toEqual([
+      'workflow_run must watch [Publish], got [Release]',
+    ]);
+  });
+
+  it('flags a check job that does not gate on a successful push run of this repository', () => {
+    expect(
+      registryViolations(
+        REGISTRY_OK.replace("github.event.workflow_run.event == 'push'", 'true'),
+        'Release',
+      ),
+    ).toEqual([`check: its if: must require github.event.workflow_run.event == 'push'`]);
+  });
+
+  it('flags another action, project code or an unchecked download in the publish job', () => {
+    expect(
+      registryViolations(
+        REGISTRY_OK.replace(
+          '      - uses: step-security/harden-runner@0000000 # v2\n',
+          '      - uses: actions/setup-node@0000000 # v7\n      - run: npx mcp-publisher publish\n',
+        ),
+        'Release',
+      ),
+    ).toEqual([
+      'publish: uses actions/setup-node',
+      'publish: runs `npx` in `npx mcp-publisher publish`',
+    ]);
+    expect(
+      registryViolations(REGISTRY_OK.replace(`MCP_PUBLISHER_SHA256: ${SHA256}`, 'X: 1'), 'Release'),
+    ).toEqual(['publish: MCP_PUBLISHER_SHA256 must be a sha256 in hex']);
+    expect(
+      registryViolations(
+        REGISTRY_OK.replace(
+          '          echo "$MCP_PUBLISHER_SHA256  a.tgz" | sha256sum --check --strict\n          tar -xzf a.tgz mcp-publisher\n',
+          '          tar -xzf a.tgz mcp-publisher\n          echo "$MCP_PUBLISHER_SHA256  a.tgz" | sha256sum --check --strict\n',
+        ),
+        'Release',
+      ),
+    ).toEqual(["publish: must check the download's sha256 before extracting or running it"]);
+  });
+});
+
 describe('the real release pipeline', () => {
   it('mints the OIDC token only in publish, and runs no project code where a token can write', () => {
     expect(oidcViolations(read('.github/workflows/release.yml'))).toEqual([]);
+  });
+
+  it('lists the MCP server from a separate workflow, after a successful Release run, with a checked binary', () => {
+    const releaseName = /^name:\s*(.+)$/m.exec(read('.github/workflows/release.yml'))?.[1]?.trim();
+    expect(releaseName).toBe('Release');
+    expect(
+      registryViolations(read('.github/workflows/mcp-registry.yml'), releaseName as string),
+    ).toEqual([]);
   });
 
   it('installs only the CLI for changesets-cli, and never caches a release install', () => {
