@@ -115,7 +115,11 @@ re-run the failed `publish` job (*Re-run failed jobs*: the packed tarballs are k
 already on npm are skipped). Nothing needs a new version. A re-run tags and releases only what it publishes itself:
 if an earlier attempt published a package but failed while tagging it or creating its GitHub Release, compare
 `git ls-remote --tags origin '@aegiskit/*'` and `gh release list` with the published versions, and create what is
-missing with `gh release create "@aegiskit/<pkg>@<ver>" --target <merge sha> --notes-file <its CHANGELOG section>`.
+missing by hand. First make sure the tag exists and points at the merge commit the Release run published; push it
+yourself if it is missing (`git tag "@aegiskit/<pkg>@<ver>" <merge sha> && git push origin "@aegiskit/<pkg>@<ver>"`).
+Then create the release from that tag only: `gh release create "@aegiskit/<pkg>@<ver>" --verify-tag --notes-file <its
+CHANGELOG section>`. Do not use `--target`: gh ignores it when the tag exists and creates the tag there when it does
+not, and with [immutable releases](#immutable-releases) a published release's tag can never be moved again.
 
 ### Adding a new public package
 
@@ -159,8 +163,13 @@ not manage these tags (its tags look like `@aegiskit/cli@0.4.0`), so moving them
    git tag -a "$tag" "$sha" -m "Aegis Action $tag (cli $ver)" && git push origin "$tag"
    git tag -fa v1 "$sha" -m "Aegis Action v1 -> $tag" && git push --force origin v1
    ```
-4. Create a GitHub Release from that tag in the web UI and tick **Publish this Action to the GitHub
-   Marketplace** (the Marketplace listing is only offered there).
+4. Create a GitHub Release in the web UI (the Marketplace listing is only offered there). Under *Choose a tag*,
+   pick the `v1.x.y` you pushed in step 3 — never `v1`, and never *Create new tag*, which makes a new tag on the
+   chosen target (by default the head of `main`) and passes the ruleset because you are an admin. Tick **Publish
+   this Action to the GitHub Marketplace** and choose its categories, then *Save draft*, check that the tag reads
+   exactly `v1.x.y`, and publish. Publishing fixes the release's tag to its commit for good
+   ([immutable releases](#immutable-releases)): a release made from `v1` would freeze `v1` for every `@v1`
+   consumer, and a wrong `v1.x.y` cannot be fixed — cut `v1.x.(y+1)` instead.
 
 **Never move `v1` before step 2 succeeds.** Every workflow pinned to `@v1` picks up the move immediately;
 if the CLI version it names does not install from npm yet, all of them fail. To roll back, move `v1` to
@@ -173,6 +182,26 @@ move or delete such a tag (admins bypass it, and each bypass is logged under the
 compromised job cannot repoint `v1` for every consumer. If step 3's push is rejected with "Repository rule
 violations", you are not pushing with an admin credential; do not disable the ruleset to get it through. The
 `@aegiskit/*` tags are outside it and stay the publish job's to create.
+
+## Immutable releases
+
+Release immutability is on for this repository since 2026-12-12 (*Settings → General → Releases*; check with
+`gh api repos/tomodahinata/aegis/immutable-releases`, which must show `"enabled": true`). What it means here:
+
+- A release published while it is on keeps its tag on its commit for good: the tag cannot be moved or deleted, and
+  assets cannot be added, replaced or removed. The title, the notes and the pre-release and latest flags can still
+  be edited.
+- It applies only to releases published after it was turned on. The earlier ones (`v1.0.0`–`v1.2.0` and the
+  `@aegiskit/*` releases before 2026-12-12) stay mutable.
+- The tag name of a deleted immutable release can never be used again, and turning the setting off does not unlock
+  the releases published while it was on.
+- The publish job needs nothing else: it creates each `@aegiskit/*` release as published (not as a draft), without
+  assets, never edits one, and a re-run releases only what that run published itself.
+- `v1` has no GitHub Release, on purpose: a tag without a release stays movable, so the ruleset above remains its
+  only guard. Never create a release from `v1`.
+- `gh release verify "<tag>" -R tomodahinata/aegis` checks that a release is immutable and carries a valid release
+  attestation. The attestation ties the tag to its commit (these releases have no assets); for the packages
+  themselves, npm provenance remains the evidence.
 
 ## Listing the MCP server in the MCP Registry
 
