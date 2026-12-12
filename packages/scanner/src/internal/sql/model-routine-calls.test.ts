@@ -209,32 +209,27 @@ describe('text in a query that PostgreSQL cannot parse as it stands', () => {
 describe('a call of a routine that revokes makes grants uncertain', () => {
   const REVOKE = fn('public.r', 'begin revoke all on public.t from anon; end');
 
-  it.each([
-    '"lock-t"',
-    '"lock t"',
-    '"Lock.T"',
-    '"-"',
-    `"it's ""x"""`,
-    '権限剥奪',
-    'señor',
-  ])('from a routine named %s', (name) => {
-    const lock = fn(`public.${name}`, 'begin revoke all on public.t from anon; end');
-    for (const setup of [
-      lock,
-      `${REVOKE} alter function public.r() rename to ${name};`,
-      REVOKE + fn(`public.${name}`, 'begin perform public.r(); end'),
-    ]) {
-      expect(uncertain(`${T}${setup} select public.other();`), setup).toEqual([]);
-      for (const use of [
-        `select public.${name}();`,
-        `do $$ begin perform public.${name}(); end $$;`,
-        `create trigger x after insert on public.t execute function public.${name}();`,
-        `${fn('public.w', `begin perform public.${name}(); end`)} select public.w();`,
+  it.each(['"lock-t"', '"lock t"', '"Lock.T"', '"-"', `"it's ""x"""`, '権限剥奪', 'señor'])(
+    'from a routine named %s',
+    (name) => {
+      const lock = fn(`public.${name}`, 'begin revoke all on public.t from anon; end');
+      for (const setup of [
+        lock,
+        `${REVOKE} alter function public.r() rename to ${name};`,
+        REVOKE + fn(`public.${name}`, 'begin perform public.r(); end'),
       ]) {
-        expect(uncertain(T + setup + use), setup + use).toEqual(['t anon: select']);
+        expect(uncertain(`${T}${setup} select public.other();`), setup).toEqual([]);
+        for (const use of [
+          `select public.${name}();`,
+          `do $$ begin perform public.${name}(); end $$;`,
+          `create trigger x after insert on public.t execute function public.${name}();`,
+          `${fn('public.w', `begin perform public.${name}(); end`)} select public.w();`,
+        ]) {
+          expect(uncertain(T + setup + use), setup + use).toEqual(['t anon: select']);
+        }
       }
-    }
-  });
+    },
+  );
 
   it.each([
     [

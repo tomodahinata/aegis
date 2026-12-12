@@ -41,14 +41,15 @@ describe('workflow-command encoding', () => {
     '%25%0D',
   ];
 
-  it.each(
-    NASTY.flatMap((file) => NASTY.map((message) => [file, message] as const)),
-  )('yields one line whose properties parse back unambiguously (file=%j, message=%j)', (file, message) => {
-    const line = formatAnnotation({ level: 'warning', file, line: 3, col: 4, message });
-    expect(line).not.toMatch(/[\r\n]/);
-    const props = line.slice('::warning '.length, line.indexOf('::', 2));
-    const parts = props.split(',');
-    expect(parts).toHaveLength(3);
-    expect(parts[0]?.slice('file='.length)).not.toContain(':');
-  });
+  it.each(NASTY.flatMap((file) => NASTY.map((message) => [file, message] as const)))(
+    'yields one line whose properties parse back unambiguously (file=%j, message=%j)',
+    (file, message) => {
+      const line = formatAnnotation({ level: 'warning', file, line: 3, col: 4, message });
+      expect(line).not.toMatch(/[\r\n]/);
+      const props = line.slice('::warning '.length, line.indexOf('::', 2));
+      const parts = props.split(',');
+      expect(parts).toHaveLength(3);
+      expect(parts[0]?.slice('file='.length)).not.toContain(':');
+    },
+  );
 });

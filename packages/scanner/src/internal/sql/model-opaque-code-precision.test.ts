@@ -29,27 +29,30 @@ describe('opaque code: a grant or an owner is graded by the object it names', ()
   it.each([
     ['a DO block', opaque],
     ['a routine body', routine],
-  ])('in %s, a grant on rows is high; EXECUTE / USAGE / a membership of a plain role are not', (_how, wrap) => {
-    for (const stmt of [
-      'grant select on public.t to anon',
-      'grant select on table public.t to authenticated',
-      'grant all on all tables in schema public to anon',
-      "execute format('grant select on %s to anon', 't')",
-      'grant service_role to authenticated',
-    ]) {
-      expect(records(model(`${T} ${wrap(stmt)}`)), stmt).toEqual(['procedural-statement:high']);
-    }
-    for (const stmt of [
-      'grant execute on function public.f(uuid) to authenticated',
-      'grant execute on all functions in schema public to anon',
-      'grant usage on schema net to anon, authenticated',
-      'grant usage, select on sequence public.t_id_seq to authenticated',
-      "execute format('grant execute on function %s to %I', 'public.f()', 'anon')",
-    ]) {
-      // The generic `grants privileges` notice: in the diff's review, never surfaced by the scan.
-      expect(records(model(`${T} ${wrap(stmt)}`)), stmt).toEqual(['procedural-statement:notice']);
-    }
-  });
+  ])(
+    'in %s, a grant on rows is high; EXECUTE / USAGE / a membership of a plain role are not',
+    (_how, wrap) => {
+      for (const stmt of [
+        'grant select on public.t to anon',
+        'grant select on table public.t to authenticated',
+        'grant all on all tables in schema public to anon',
+        "execute format('grant select on %s to anon', 't')",
+        'grant service_role to authenticated',
+      ]) {
+        expect(records(model(`${T} ${wrap(stmt)}`)), stmt).toEqual(['procedural-statement:high']);
+      }
+      for (const stmt of [
+        'grant execute on function public.f(uuid) to authenticated',
+        'grant execute on all functions in schema public to anon',
+        'grant usage on schema net to anon, authenticated',
+        'grant usage, select on sequence public.t_id_seq to authenticated',
+        "execute format('grant execute on function %s to %I', 'public.f()', 'anon')",
+      ]) {
+        // The generic `grants privileges` notice: in the diff's review, never surfaced by the scan.
+        expect(records(model(`${T} ${wrap(stmt)}`)), stmt).toEqual(['procedural-statement:notice']);
+      }
+    },
+  );
 
   it('OWNER TO an API role is high for a relation (or a kind computed at run time), not for a routine', () => {
     for (const stmt of [

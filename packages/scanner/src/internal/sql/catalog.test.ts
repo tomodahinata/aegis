@@ -521,9 +521,12 @@ describe('CatalogState — code attached to tables, names and the type system', 
       'ALTER FUNCTION … RENAME',
       `create function f() returns void language sql as $f$ alter function public.g() rename to now $f$`,
     ],
-  ])('a routine whose body has %s counts as user code (calling it forgets the proofs)', (_name, statement) => {
-    expect(after(statement).userCodeMayChangeExistence()).toBe(true);
-  });
+  ])(
+    'a routine whose body has %s counts as user code (calling it forgets the proofs)',
+    (_name, statement) => {
+      expect(after(statement).userCodeMayChangeExistence()).toBe(true);
+    },
+  );
 
   it('attached code and names are journaled with a speculative section', () => {
     const c = after(
@@ -621,20 +624,20 @@ describe('CatalogState — ALTER INDEX … RENAME TO renames a table it names (#
   const pgTables = (c: CatalogState, name: string) =>
     c.tableExists({ name, schema: 'public', catalog: 'pg_tables' });
 
-  it.each([
-    'alter index public.t rename to t_old',
-    'alter index if exists t rename to "t_old"',
-  ])('%s moves the table and its policies', (rename) => {
-    const c = after(
-      'create table public.t (id int)',
-      'create policy p on public.t using (true)',
-      rename,
-    );
-    expect(pgTables(c, 't')).toBe(false);
-    expect(pgTables(c, 't_old')).toBe(true);
-    expect(has(c, 'p')).toBe(false);
-    expect(has(c, 'p', 't_old')).toBe(true);
-  });
+  it.each(['alter index public.t rename to t_old', 'alter index if exists t rename to "t_old"'])(
+    '%s moves the table and its policies',
+    (rename) => {
+      const c = after(
+        'create table public.t (id int)',
+        'create policy p on public.t using (true)',
+        rename,
+      );
+      expect(pgTables(c, 't')).toBe(false);
+      expect(pgTables(c, 't_old')).toBe(true);
+      expect(has(c, 'p')).toBe(false);
+      expect(has(c, 'p', 't_old')).toBe(true);
+    },
+  );
 
   it('a real index rename leaves every table and policy known', () => {
     const c = after(
@@ -690,26 +693,23 @@ describe('CatalogState — transaction control (#5)', () => {
       'create policy "read" on public.t using (true)',
     );
 
-  it.each([
-    'set constraints all immediate',
-    'commit',
-    'end',
-    'prepare transaction',
-  ])('%s runs deferred constraint triggers once one may exist → taints', (statement) => {
-    const c = known(DEFERRED);
-    c.observe(statement);
-    expect(has(c, 'read')).toBeUndefined();
-  });
+  it.each(['set constraints all immediate', 'commit', 'end', 'prepare transaction'])(
+    '%s runs deferred constraint triggers once one may exist → taints',
+    (statement) => {
+      const c = known(DEFERRED);
+      c.observe(statement);
+      expect(has(c, 'read')).toBeUndefined();
+    },
+  );
 
-  it.each([
-    'set constraints all immediate',
-    'commit',
-    'end',
-  ])('%s without any constraint trigger keeps knowledge', (statement) => {
-    const c = known();
-    c.observe(statement);
-    expect(has(c, 'read')).toBe(true);
-  });
+  it.each(['set constraints all immediate', 'commit', 'end'])(
+    '%s without any constraint trigger keeps knowledge',
+    (statement) => {
+      const c = known();
+      c.observe(statement);
+      expect(has(c, 'read')).toBe(true);
+    },
+  );
 
   it('a constraint trigger created through dynamic SQL counts too', () => {
     const c = known(
@@ -719,17 +719,15 @@ describe('CatalogState — transaction control (#5)', () => {
     expect(has(c, 'read')).toBeUndefined();
   });
 
-  it.each([
-    'rollback',
-    'rollback to savepoint s',
-    'abort',
-    'ROLLBACK WORK',
-  ])('%s undoes what this shadow already applied → every policy and table unknowable', (statement) => {
-    const c = after('create table public.t (id int)', 'create policy p on public.t using (true)');
-    c.observe(statement);
-    expect(has(c, 'p')).toBeUndefined();
-    expect(c.tableExists({ name: 't', schema: 'public', catalog: 'pg_tables' })).toBeUndefined();
-  });
+  it.each(['rollback', 'rollback to savepoint s', 'abort', 'ROLLBACK WORK'])(
+    '%s undoes what this shadow already applied → every policy and table unknowable',
+    (statement) => {
+      const c = after('create table public.t (id int)', 'create policy p on public.t using (true)');
+      c.observe(statement);
+      expect(has(c, 'p')).toBeUndefined();
+      expect(c.tableExists({ name: 't', schema: 'public', catalog: 'pg_tables' })).toBeUndefined();
+    },
+  );
 
   it('BEGIN, SAVEPOINT and RELEASE stay inert', () => {
     const c = after('create table public.t (id int)', 'create policy p on public.t using (true)');

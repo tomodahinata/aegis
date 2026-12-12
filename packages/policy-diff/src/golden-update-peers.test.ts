@@ -38,29 +38,31 @@ const NO_ROWS: readonly (readonly [string, string])[] = [
 ];
 
 describe('a policy that targets no row, beside one that does', () => {
-  it.each(
-    NO_ROWS,
-  )('%s WITH CHECK (true) added beside an owner policy → widening high', (_n, rest) => {
-    const deltas = diff(OWN, `${OWN} ${policy('loose', rest)}`);
-    expect(deltas.map((d) => [d.kind, d.severity])).toEqual([['widening', 'high']]);
-    expect(deltas[0]?.transitions.filter((t) => t.command === 'update')).toEqual([
-      {
-        role: 'authenticated',
-        command: 'update',
-        before: 'none',
-        after: 'all',
-        kind: 'widening',
-        severity: 'high',
-      },
-    ]);
-  });
+  it.each(NO_ROWS)(
+    '%s WITH CHECK (true) added beside an owner policy → widening high',
+    (_n, rest) => {
+      const deltas = diff(OWN, `${OWN} ${policy('loose', rest)}`);
+      expect(deltas.map((d) => [d.kind, d.severity])).toEqual([['widening', 'high']]);
+      expect(deltas[0]?.transitions.filter((t) => t.command === 'update')).toEqual([
+        {
+          role: 'authenticated',
+          command: 'update',
+          before: 'none',
+          after: 'all',
+          kind: 'widening',
+          severity: 'high',
+        },
+      ]);
+    },
+  );
 
-  it.each(
-    NO_ROWS.filter(([name]) => !name.startsWith('FOR ALL')),
-  )('%s WITH CHECK (true) alone is silent: nobody can target a row', (_n, rest) => {
-    expect(brief('', policy('loose', rest))).toEqual([]);
-    expect(brief(policy('loose', rest), '')).toEqual([]);
-  });
+  it.each(NO_ROWS.filter(([name]) => !name.startsWith('FOR ALL')))(
+    '%s WITH CHECK (true) alone is silent: nobody can target a row',
+    (_n, rest) => {
+      expect(brief('', policy('loose', rest))).toEqual([]);
+      expect(brief(policy('loose', rest), '')).toEqual([]);
+    },
+  );
 
   it.each(NO_ROWS)('the reverse: %s exists, the owner policy is added → high', (_n, rest) => {
     const loose = policy('loose', rest);

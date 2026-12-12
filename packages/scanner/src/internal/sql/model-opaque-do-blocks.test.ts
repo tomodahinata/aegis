@@ -46,24 +46,25 @@ describe('A: a DO block the replay cannot inline fails closed', () => {
     }
   });
 
-  it.each(
-    WRAPS,
-  )('a function rewrite or attribute change is at least a notice (%s)', (_how, wrap) => {
-    // Made SECURITY DEFINER with no search_path pinned in the block: high, as top-level
-    // `rls/security-definer-search-path` is (re-verify of #14). Pinned in the same block: a notice.
-    expect(net(wrap('alter function public.all_rows() security definer'))).toEqual([
-      'procedural-statement:high',
-    ]);
-    for (const stmt of [
-      "alter function public.all_rows() security definer set search_path = ''",
-      'alter routine public.all_rows() owner to anon_owner',
-      'alter procedure public.p() set search_path = default',
-      'create or replace function public.can_read(u uuid) returns boolean language sql stable as $f$ select true $f$',
-      'create procedure public.p() language sql as $f$ select 1 $f$',
-    ]) {
-      expect(net(wrap(stmt)), stmt).toEqual(['procedural-statement:notice']);
-    }
-  });
+  it.each(WRAPS)(
+    'a function rewrite or attribute change is at least a notice (%s)',
+    (_how, wrap) => {
+      // Made SECURITY DEFINER with no search_path pinned in the block: high, as top-level
+      // `rls/security-definer-search-path` is (re-verify of #14). Pinned in the same block: a notice.
+      expect(net(wrap('alter function public.all_rows() security definer'))).toEqual([
+        'procedural-statement:high',
+      ]);
+      for (const stmt of [
+        "alter function public.all_rows() security definer set search_path = ''",
+        'alter routine public.all_rows() owner to anon_owner',
+        'alter procedure public.p() set search_path = default',
+        'create or replace function public.can_read(u uuid) returns boolean language sql stable as $f$ select true $f$',
+        'create procedure public.p() language sql as $f$ select 1 $f$',
+      ]) {
+        expect(net(wrap(stmt)), stmt).toEqual(['procedural-statement:notice']);
+      }
+    },
+  );
 
   it.each(WRAPS)('any other DDL is a notice by default (%s)', (_how, wrap) => {
     for (const stmt of [
@@ -109,16 +110,17 @@ describe('A: a DO block the replay cannot inline fails closed', () => {
     ]);
   });
 
-  it.each(
-    WRAPS,
-  )('an option list it cannot read counts as a change (fail closed) (%s)', (_how, wrap) => {
-    for (const stmt of [
-      'alter view public.v reset (check_option',
-      'alter view public.v set (security_invoker = false',
-    ]) {
-      expect(net(wrap(stmt)), stmt).toEqual(['procedural-statement:high']);
-    }
-  });
+  it.each(WRAPS)(
+    'an option list it cannot read counts as a change (fail closed) (%s)',
+    (_how, wrap) => {
+      for (const stmt of [
+        'alter view public.v reset (check_option',
+        'alter view public.v set (security_invoker = false',
+      ]) {
+        expect(net(wrap(stmt)), stmt).toEqual(['procedural-statement:high']);
+      }
+    },
+  );
 
   it('the security_invoker option inside an EXECUTE string is read too', () => {
     expect(
