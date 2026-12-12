@@ -40,7 +40,7 @@
     "lefthook": "^2.1.10",
     "turbo": "^2.10.4",
     "typescript": "catalog:",
-    "vite": "^8.4.1",
+    "vite": "^8.4.2",
     "vitest": "catalog:"
   },
   "pnpm": {
