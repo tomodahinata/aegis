@@ -11,11 +11,14 @@ updates:
     open-pull-requests-limit: 10
     groups:
       # vitest and its coverage provider must move together: a vitest major with a stale
-      # @vitest/coverage-v8 breaks the coverage run ("Expected string coverage payload", #34).
+      # @vitest/coverage-v8 breaks the coverage run ("Expected string coverage payload", #34, #65).
       vitest:
         patterns: ["vitest", "@vitest/*", "vite"]
+      # A group with no patterns counts as more specific than any pattern, so without the exclusion this group
+      # takes @vitest/coverage-v8 away from the vitest group (#65 moved vitest alone) and vite lands in both PRs.
       minor-and-patch:
         update-types: [minor, patch]
+        exclude-patterns: ["vitest", "@vitest/*", "vite"]
     ignore:
       # @types/node is pinned to the lowest supported Node major (engines floor) so the types forbid
       # APIs our users' runtimes lack. Bump it deliberately with the engines floor, never automatically.
