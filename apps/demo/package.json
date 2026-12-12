@@ -10,15 +10,15 @@
   "dependencies": {
     "@aegiskit/core": "workspace:*",
     "@aegiskit/next": "workspace:*",
-    "next": "^16.5.0",
-    "react": "^19.2.7",
-    "react-dom": "^19.2.7",
+    "next": "^16.5.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "zod": "catalog:"
   },
   "devDependencies": {
     "@types/node": "catalog:",
-    "@types/react": "^19.0.0",
-    "@types/react-dom": "^19.0.0",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
     "typescript": "catalog:"
   }
 }
